@@ -1,4 +1,4 @@
-"""Measure PING and alternating SELECT commands against the SLM USB Scan server."""
+"""Measure PING and cyclic SELECT commands against the SLM USB Scan server."""
 
 import argparse
 import csv
@@ -47,7 +47,7 @@ def run(args):
                 for step in range(args.count + 1):
                     if step:
                         sleep(args.interval)
-                    index = args.indices[step % 2]
+                    index = step % args.slots
                     command = f'SELECT {index}'
                     reply, rtt_ns = exchange(conn, reader, command)
                     response, _, failures = reply.partition('|')
@@ -81,8 +81,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='10.128.11.40')
     parser.add_argument('--port', type=int, default=5555)
-    parser.add_argument('--indices', type=int, nargs=2, default=(0, 1), metavar=('A', 'B'))
-    parser.add_argument('--count', type=int, default=20, help='Number of switches after selecting A')
+    parser.add_argument('--slots', type=int, default=2, metavar='N',
+                        help='Cycle through uploaded indices 0 to N-1 (default: 2)')
+    parser.add_argument('--count', type=int, default=20, help='Number of switches after selecting index 0')
     parser.add_argument('--interval', type=float, default=0.1, help='Seconds between selections')
     parser.add_argument('--timeout', type=float, default=15,
                         help='Socket timeout in seconds for connecting, sending, and waiting for a reply (default: 15)')
@@ -90,8 +91,8 @@ def main():
     parser.add_argument('--output', type=Path,
                         default=Path('trigger') / f'slm_trigger_{datetime.now():%Y%m%d_%H%M%S_%f}.csv')
     args = parser.parse_args()
-    if args.count < 1 or len(set(args.indices)) != 2 or min(args.indices) < 0:
-        parser.error('Use a positive count and two distinct, nonnegative indices')
+    if args.count < 1 or args.slots < 1:
+        parser.error('Use a positive count and a positive number of slots')
     if not (1 <= args.port <= 65535 and math.isfinite(args.timeout) and args.timeout > 0
             and math.isfinite(args.interval) and args.interval >= 0):
         parser.error('Use a valid TCP port, a positive timeout, and a nonnegative interval')
