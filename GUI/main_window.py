@@ -1199,7 +1199,11 @@ class MainWindow(W.QMainWindow):
         """Stop triggers and release USB on the background worker."""
         def disconnect():
             self.usb_listener.stop()
-            self.usb_controller.close()
+            if self.usb_controller.status()['mode'] == 1:
+                self.usb_controller.enable_dvi()
+            else:
+                self.usb_controller.close()
+
         self._usb_submit(disconnect, 'Disconnecting USB…')
 
     def _usb_update_buttons(self, *_):

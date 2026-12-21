@@ -131,6 +131,17 @@ class USBScan:
             self.dll.Reboot(self.board)
             self._release()  # Reboot invalidates the SDK connection.
 
+    def enable_dvi(self):
+        """Switch to DVI mode and reboot the controller."""
+        with self.lock:
+            self._require()
+            if self.armed:
+                raise RuntimeError('Stop the trigger listener first')
+
+            _check(self.dll.Mode_Select(self.board, 0), 'Mode_Select')
+            self.dll.Reboot(self.board)
+            self._release()
+
     def _require(self, usb=False):
         if self.dll is None:
             raise RuntimeError('Connect the USB SLM first')
