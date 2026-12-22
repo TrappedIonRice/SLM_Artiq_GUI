@@ -45,9 +45,8 @@ def test_loopback(tmp_path, monkeypatch):
 
     app = W.QApplication.instance() or W.QApplication([])
     settings = QSettings(str(tmp_path/'host.ini'), QSettings.IniFormat)
-    retired = dict(first_round=False, target_loss=1e6, patience=1)
     settings.setValue('simulated_controls', json.dumps({
-        'base_config': dict(panel.RunConfig().snapshot(), name='historical', **retired),
+        'base_config': dict(panel.RunConfig().snapshot(), name='restored_config'),
         'task_name': 'restored',
     }))
     monkeypatch.setattr(panel, 'QSettings', lambda *_: settings)
@@ -91,7 +90,7 @@ def test_loopback(tmp_path, monkeypatch):
         wait(lambda: not client.future)
         assert 'online' in client.status.text()
         # Validate the negative paths over real TCP and check the old panel survives.
-        assert host._base_config.name == 'historical'
+        assert host._base_config.name == 'restored_config'
         assert host.optimization_name.text() == 'restored'
         previous = host._config()
         for payload in (b'{', b'{"mode":"broken"}', b'{"corrections":{"lut":{"path":"../x.npy"}}}'):
@@ -117,17 +116,12 @@ def test_loopback(tmp_path, monkeypatch):
                 raw['gui']['scan'] = scan
             if kind in ('position', 'hg'):
                 raw['angles_deg'] = [33.]
-            client.load(dict(raw, **retired))
+            client.load(raw)
             client.fields['learning_rate'].setText('0.003')
             client.path = client.folder/(kind+'.json')
             client.save()
             client.open(client.path)
             client.auto.setChecked(False)
-            # Exercise a legacy payload sent directly over TCP, then the normal editor.
-            client.submit(lambda: request(address, 'UPLOAD_PRESET', json.dumps(dict(raw, **retired)).encode(),
-                                          filename='legacy.json'), lambda _: None)
-            wait(lambda: not client.future)
-            assert host._base_config.name == kind
             client.upload()
             wait(lambda: not client.future)
             assert 'Loaded' in client.status.text(), client.status.text()
@@ -135,10 +129,7 @@ def test_loopback(tmp_path, monkeypatch):
             assert host.scan_settings == scan and cfg.learning_rate == .003 and cfg.mode == raw['mode']
             assert host._zernike == raw['gui']['zernike']
             if not scan:
-                legacy = client.path.with_name('legacy.json')
-                legacy.write_text(json.dumps(dict(json.loads(client.path.read_text()), **retired)))
-                local = load_preset(legacy)
-                assert not retired.keys() & local.snapshot().keys()
+                local = load_preset(client.path)
                 expected = build_problem(local)
                 actual = build_problem(cfg)
                 np.testing.assert_array_equal(actual.target, expected.target)

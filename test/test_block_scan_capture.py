@@ -1,4 +1,3 @@
-import json
 from threading import Event
 
 import numpy as np
@@ -25,10 +24,6 @@ def test_streamed_block_scan(tmp_path, dtype):
     task = TaskContext(Event())
     root = prepare_calibration(workflow, config, grid, CaptureSettings(4, 0, 0),
                                {'roi': [0, 8, 0, 10]}, task=task, runs=tmp_path)
-    archive = root/'calibration.json'
-    metadata = json.loads(archive.read_text(encoding='utf8'))
-    metadata['inputs']['config'].update(first_round=False, target_loss=1e6, patience=1)
-    archive.write_text(json.dumps(metadata), encoding='utf8')
     assert not list((root/'slm_phase').iterdir())
     capture_calibration(workflow, root, task=task)
     assert len(slm.frames) == 9

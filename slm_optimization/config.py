@@ -100,7 +100,7 @@ class RunConfig:
 
 def without_retired_fields(values):
     """Copy serialized configuration while dropping known historical fields."""
-    retired = {'curvature_factors', 'stage2_start_iteration', 'first_round', 'target_loss', 'patience'}
+    retired = {'curvature_factors', 'stage2_start_iteration'}
     return {key: value for key, value in values.items() if key not in retired}
 
 
