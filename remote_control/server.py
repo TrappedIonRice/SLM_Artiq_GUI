@@ -202,7 +202,21 @@ class Receiver(QObject):
                              ('Client IPv4', '127.0.0.1'), ('Folder', str(Path.home()/'received_presets'))]:
             entry = W.QLineEdit(str(settings.value('tcp/'+key, default)))
             entries[key] = entry
-            form.addRow(key, entry)
+            if key == 'Folder':
+                folder_row = W.QHBoxLayout()
+                folder_row.addWidget(entry)
+                browse = W.QPushButton('Browse…')
+                folder_row.addWidget(browse)
+                form.addRow(key, folder_row)
+
+                def choose_folder(checked=False, folder_entry=entry):
+                    path = W.QFileDialog.getExistingDirectory(box, 'Select preset receiver folder', folder_entry.text())
+                    if path:
+                        folder_entry.setText(path)
+
+                browse.clicked.connect(choose_folder)
+            else:
+                form.addRow(key, entry)
         status = W.QLabel(self.state)
         start, stop = W.QPushButton('Start TCP'), W.QPushButton('Stop TCP')
         form.addRow(start, stop)

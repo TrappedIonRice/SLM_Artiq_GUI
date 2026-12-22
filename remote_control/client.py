@@ -76,8 +76,17 @@ class Client(W.QMainWindow):
             ('Test connection', self.ping), ('Select folder', self.choose))
         split = W.QSplitter()
         layout.addWidget(split, 1)
+        library = W.QWidget()
+        library_layout = W.QVBoxLayout(library)
+        library_layout.setContentsMargins(0, 0, 0, 0)
+        library_layout.addWidget(W.QLabel('Local presets'))
         self.files = W.QListWidget()
-        split.addWidget(self.files)
+        library_layout.addWidget(self.files, 1)
+        self.empty_library = W.QLabel('No presets here. Use Save As or select a folder containing JSON presets.')
+        self.empty_library.setWordWrap(True)
+        library_layout.addWidget(self.empty_library)
+        library_layout.addStretch()
+        split.addWidget(library)
         self.files.itemDoubleClicked.connect(lambda item: self.guard(lambda: self.open(self.folder/item.text())))
         scroll = W.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -102,10 +111,10 @@ class Client(W.QMainWindow):
             field.textEdited.connect(self.mark)
         self.label('waist_row_px', 'Waist (FFT row px)')
         self.label('angles_deg', 'Angles (degrees, list or null)')
-        self.advanced = W.QPlainTextEdit()
-        self.advanced.setMinimumHeight(240)
-        self.form.addRow('Other settings (JSON)', self.advanced)
-        self.advanced.textChanged.connect(self.mark)
+        self.advanced_json = ''
+        advanced_button = W.QPushButton('Advanced Settings…')
+        advanced_button.clicked.connect(self.edit_advanced)
+        self.form.addRow(advanced_button)
         self.kind.currentIndexChanged.connect(self.change_kind)
         self.mode.currentTextChanged.connect(self.visibility)
         self.mode.currentTextChanged.connect(self.mark)
@@ -167,6 +176,37 @@ class Client(W.QMainWindow):
         self.label('step', 'Step [X %, Y %]' if position else 'Amplitude increment')
         self.label('count', 'Count [Nx, Ny]' if position else 'Points')
 
+    def edit_advanced(self):
+        """Edit advanced JSON in a dialog and commit only on acceptance."""
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle('Advanced Settings')
+        dialog.resize(680, 520)
+        layout = W.QVBoxLayout(dialog)
+        editor = W.QPlainTextEdit(self.advanced_json)
+        layout.addWidget(editor)
+        error = W.QLabel()
+        error.setWordWrap(True)
+        layout.addWidget(error)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.Ok | W.QDialogButtonBox.Cancel)
+        layout.addWidget(buttons)
+
+        def accept():
+            text = editor.toPlainText()
+            try:
+                if not isinstance(json.loads(text), dict):
+                    raise ValueError('Enter a JSON object')
+            except ValueError as exc:
+                error.setText(str(exc))
+                return
+            if text != self.advanced_json:
+                self.advanced_json = text
+                self.mark()
+            dialog.accept()
+
+        buttons.accepted.connect(accept)
+        buttons.rejected.connect(dialog.reject)
+        dialog.exec_()
+
     def change_kind(self, *_):
         """Initialize task-dependent defaults without changing common fields."""
         kind = KINDS[self.kind.currentIndex()]
@@ -179,16 +219,16 @@ class Client(W.QMainWindow):
                     self.fields['angles_deg'].setText(json.dumps(angles[:1]))
             except ValueError:
                 pass
-        if self.advanced.toPlainText():
+        if self.advanced_json:
             try:
-                values = json.loads(self.advanced.toPlainText())
+                values = json.loads(self.advanced_json)
                 if isinstance(values, dict):
                     for key in EXPORT:
                         if kind == 'single':
                             values.setdefault(key, RunConfig().snapshot()[key])
                         else:
                             values.pop(key, None)
-                    self.advanced.setPlainText(json.dumps(values, indent=2))
+                    self.advanced_json = json.dumps(values, indent=2)
             except ValueError:
                 pass
         self.visibility()
@@ -217,14 +257,14 @@ class Client(W.QMainWindow):
         if scan:
             for key in EXPORT:
                 data.pop(key, None)
-        self.advanced.setPlainText(json.dumps(data, indent=2))
+        self.advanced_json = json.dumps(data, indent=2)
         self.visibility()
         self.dirty = False
 
     def values(self):
         """Rebuild and validate the exact payload used for Save and Upload."""
         kind = KINDS[self.kind.currentIndex()]
-        data = json.loads(self.advanced.toPlainText())
+        data = json.loads(self.advanced_json)
         if not isinstance(data, dict):
             raise ValueError('Other settings must be a JSON object')
         data['mode'] = self.mode.currentText()
@@ -253,6 +293,9 @@ class Client(W.QMainWindow):
         """List presets and recover pending transfers after a client restart."""
         self.files.clear()
         self.files.addItems(sorted(p.name for p in self.folder.glob('*.json')))
+        self.files.setToolTip(str(self.folder))
+        self.files.setVisible(self.files.count() > 0)
+        self.empty_library.setVisible(self.files.count() == 0)
         self.results = self.folder/'results'
         self.results.mkdir(exist_ok=True)
         self.pending.clear()

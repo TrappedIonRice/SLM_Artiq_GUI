@@ -399,7 +399,6 @@ class MainWindow(W.QMainWindow):
                 self._submit('Disconnect camera', lambda task: self.workflow.camera.close())
             dialog.accept()
 
-        self.receiver.settings(body, tcp_settings)
         actions = W.QGridLayout()
         body.addLayout(actions)
         for name, action in [('Connect / apply camera settings', camera_connect),
@@ -411,6 +410,7 @@ class MainWindow(W.QMainWindow):
             button.clicked.connect(lambda checked, fn=action: self._guard(fn))
             index = actions.count()
             actions.addWidget(button, index//2, index%2)
+        self.receiver.settings(body, tcp_settings)
         # Dialog widgets are temporary and do not participate in the main window busy state.
         del self._controls[original_controls:]
         dialog.exec_()
