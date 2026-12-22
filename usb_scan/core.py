@@ -80,6 +80,10 @@ def _library(directory):
         raise
 
 
+class USBUnavailable(RuntimeError):
+    """The SDK cannot load or no USB controller was detected."""
+
+
 class USBScan:
     """Serialize USB access while keeping triggered slot selection independent of Qt."""
 
@@ -92,6 +96,7 @@ class USBScan:
         self.current_index, self.next_index = None, 0
         self.armed, self.wrap = False, False
         self.trigger_count, self.command_ns = 0, 0
+        self._dll_start_ns = self._dll_end_ns = 0
         self.last_error = ''
 
     def connect(self, directory, count=1, index=0):
@@ -101,13 +106,18 @@ class USBScan:
                 raise RuntimeError('Disconnect USB before reconnecting')
             if type(count) is not int or count < 1 or not 0 <= index < count:
                 raise ValueError('Check controller count and device index')
-            dll, handle = _library(directory)
+            try:
+                dll, handle = _library(directory)
+            except (OSError, AttributeError) as error:
+                raise USBUnavailable(f'USB SDK unavailable: {error}') from error
             ids = (U8*count)()
             opened = dll.Open_Dev(ids, count)
             if opened != count:
                 if opened > 0:
                     dll.Close_Dev(ids, min(opened, count))
                 handle.close()
+                if opened == 0:
+                    raise USBUnavailable('No USB controller detected')
                 raise RuntimeError(f'Expected {count} USB controllers, SDK found {opened}')
             self.dll, self.handle, self.ids, self.board = dll, handle, ids, ids[index]
             try:
@@ -121,26 +131,64 @@ class USBScan:
                 raise
             return self.status()
 
+    def connect_usb(self, directory, count=1, index=0, *, cancel=None):
+        """Keep the USB-only entry point for existing callers."""
+        return self.connect_mode(directory, count, index, target_mode=1, cancel=cancel)
+
+    def connect_mode(self, directory, count=1, index=0, *, target_mode, cancel=None):
+        """Open the requested mode (0 DVI, 1 USB) and verify any reboot."""
+        if target_mode not in (0, 1):
+            raise ValueError('Expected DVI (0) or USB (1)')
+        name = ('DVI', 'USB')[target_mode]
+        from threading import Event
+        cancel = cancel or Event()
+        state = self.connect(directory, count, index)
+        if state['mode'] == target_mode:
+            return state
+        try:
+            if state['mode'] not in (0, 1) or not state['serial']:
+                raise RuntimeError('Cannot verify controller mode or serial')
+            self._reboot_into(target_mode)
+        except Exception:
+            self.close()
+            raise
+
+        # Never repeat Mode_Select while Windows is rebuilding the USB device list.
+        reason = 'controller unavailable'
+        for _ in range(30):
+            if cancel.wait(0.5):
+                raise RuntimeError('USB reconnect cancelled')
+            try:
+                current = self.connect(directory, count, index)
+            except (RuntimeError, OSError) as error:
+                reason = str(error)
+                continue
+            if current['serial'] != state['serial']:
+                self.close()
+                raise RuntimeError('USB controller changed after reboot; check device index')
+            if current['mode'] == target_mode:
+                return current
+            reason = f"mode still {current['mode']}"
+            self.close()
+        raise RuntimeError(f'{name} mode not confirmed after reboot: {reason}')
+
     def enable_usb(self):
         """Select USB mode and reboot; reconnect after USB re-enumeration completes."""
-        with self.lock:
-            self._require()
-            if self.armed:
-                raise RuntimeError('Stop the trigger listener first')
-            _check(self.dll.Mode_Select(self.board, 1), 'Mode_Select')
-            self.dll.Reboot(self.board)
-            self._release()  # Reboot invalidates the SDK connection.
+        self._reboot_into(1)
 
     def enable_dvi(self):
-        """Switch to DVI mode and reboot the controller."""
+        """Switch to DVI and reboot for callers managing their own reconnect."""
+        self._reboot_into(0)
+
+    def _reboot_into(self, target_mode):
+        """Switch the connected board and invalidate the current SDK session."""
         with self.lock:
             self._require()
             if self.armed:
                 raise RuntimeError('Stop the trigger listener first')
-
-            _check(self.dll.Mode_Select(self.board, 0), 'Mode_Select')
+            _check(self.dll.Mode_Select(self.board, target_mode), 'Mode_Select')
             self.dll.Reboot(self.board)
-            self._release()
+            self._release()  # Reboot invalidates the SDK connection.
 
     def _require(self, usb=False):
         if self.dll is None:

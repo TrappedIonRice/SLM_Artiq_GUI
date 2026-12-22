@@ -10,3 +10,5 @@ runs/
 scan/
 calibration/
 *.log
+trigger/
+test/trigger/

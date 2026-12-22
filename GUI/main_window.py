@@ -13,21 +13,23 @@ from PyQt5.QtCore import QLocale, QSettings, Qt, QTimer
 from PyQt5.QtGui import QDoubleValidator
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from usb_scan.core import TriggerServer, USBScan, bmp_files
+from remote_control.server import Receiver
+from remote_control.preset_editor import expand, portable, scan_values
+from usb_scan.core import TriggerServer, USBScan, USBUnavailable, bmp_files
 
 from data_processing.phase_extraction import phasemap_3step
 from data_processing.report import plot_measurement
 from hardware_control.camera import CameraConfig, FlirCamController, list_cameras, nearest_camera_roi
 from hardware_control.fake_devices import FakeCamController, FakeSLMController
 from hardware_control.slm import SLMConfig, SLMController, list_monitors
-from slm_optimization.config import RunConfig, load_preset, validate_config
+from slm_optimization.config import RunConfig, load_preset, validate_config, without_retired_fields
 from slm_optimization.interfaces import load_corrections
 from slm_optimization.optics import _curvature_phase, _spot_layout, steering_frequency
 from slm_optimization.result_paths import CALIBRATION_ROOT, OPTIMIZATION_ROOT, SCAN_ROOT, validate_task_name
 from slm_optimization.workflow import _encode_phase, _reconstruct_exported_field, load_exported_phase
 from .calibration_workflow import (ANGLES, analyze_calibration, block_camera_center, block_grid,
                                    block_steering_slope, capture_calibration,
-                                   captured_means, manual_block_grid,
+                                   captured_means, load_calibration_image, manual_block_grid,
                                    prepare_calibration, reference_grid)
 from .experiment_workflow import (CaptureSettings, _radians, analytic_pattern,
                                   load_npz, load_pattern, read_settings, resolved_correction_sources,
@@ -96,6 +98,7 @@ class MainWindow(W.QMainWindow):
         central = W.QWidget()
         self.setCentralWidget(central)
         self.layout = W.QVBoxLayout(central)
+        self.receiver = Receiver(self)
         self._device_bar()
         self.tabs = W.QTabWidget()
         self.layout.addWidget(self.tabs, 1)
@@ -240,7 +243,18 @@ class MainWindow(W.QMainWindow):
         def state(device):
             """Return a short status for a device or bridge."""
             return ('Simulated' if device.simulated else 'Connected') if device and device.connected else 'Disconnected'
-        self.devices.setText(f'Camera  {state(self.workflow.camera)}     SLM  {state(self.bridge)}')
+        slm = state(self.bridge)
+        if self.usb_future is None:
+            usb = self.usb_controller.status()
+            self._usb_mode = usb['mode'] if usb['connected'] else None
+        mode = getattr(self, '_usb_mode', None)
+        if mode is not None:
+            slm = 'Connected / ' + {0: 'DVI', 1: 'USB'}.get(mode, 'unknown')
+        elif self.bridge.connected and not self.bridge.simulated:
+            slm += ' / DVI' if self._dvi_verified else ' / DVI (unverified)'
+        else:
+            slm += ' / --'
+        self.devices.setText(f'Camera  {state(self.workflow.camera)}     SLM  {slm}     TCP  {self.receiver.state}')
 
     def _device_dialog(self):
         """Edit device settings and connect one device at a time."""
@@ -250,6 +264,8 @@ class MainWindow(W.QMainWindow):
         body = W.QVBoxLayout(dialog)
         form = W.QFormLayout()
         body.addLayout(form)
+        # Keep the device dialog usable on small screens.
+        tcp_settings = self._user_settings()
         cam = self.camera_config
         slm = self.slm_config
         serial = W.QComboBox()
@@ -262,13 +278,8 @@ class MainWindow(W.QMainWindow):
         roi = self._line(form, 'ROI [x, y, width, height]', json.dumps(cam.roi) if cam.roi else '')
         fmt = self._line(form, 'Pixel format', cam.pixel_format or '')
         timeout = self._line(form, 'Timeout (ms)', cam.timeout_ms)
-        backend = self._choice(form, 'SLM backend', ['opencv', 'dll'])
-        backend.setCurrentText(slm.backend)
         monitor = W.QComboBox()
         form.addRow('SLM screen', monitor)
-        native = self._line(form, 'DLL monitor number', '' if slm.dll_monitor_no is None else slm.dll_monitor_no)
-        dll = self._line(form, 'Display DLL', slm.dll_path or '')
-        control = self._line(form, 'Drive-control DLL', slm.control_dll_path or '')
         replay = self._path(form, 'Camera replay NPY')
         replay.setText(self._replay_path)
         replay.setPlaceholderText('Blank uses optical simulation')
@@ -331,10 +342,7 @@ class MainWindow(W.QMainWindow):
                 float(gain.text()) if gain.text() else None, selected_roi,
                 fmt.text() or None, int(timeout.text()))
             self.slm_config = SLMConfig(
-                backend=backend.currentText(), monitor_index=monitor.currentData(),
-                dll_path=dll.text() or None, control_dll_path=control.text() or None,
-                dll_monitor_no=int(native.text()) if native.text() else None,
-                window_no=slm.window_no, offset_xy=slm.offset_xy, low_noise=slm.low_noise, slm_id=slm.slm_id)
+                backend='opencv', monitor_index=monitor.currentData())
             self._replay_path = replay.text()
             self._save_device_defaults()
             if not self.simulated:
@@ -373,20 +381,16 @@ class MainWindow(W.QMainWindow):
 
         def slm_connect():
             """Open or switch the selected display from the GUI thread."""
-            if self.usb_controller.status()['connected']:
+            if self.usb_future is not None or self.usb_controller.status()['connected']:
                 raise RuntimeError('Disconnect USB Scan before connecting the DVI display backend')
             save_settings()
             if self.simulated:
                 shape = self._fake_slm_shape()
+                self.bridge.close()
+                self.bridge.device = FakeSLMController(shape)
+                self.bridge.initialize()
             else:
-                index = self.slm_config.monitor_index
-                monitor = next((item for item in list_monitors() if item.index == index), None)
-                if monitor is None:
-                    raise ValueError('Select a detected SLM screen before connecting')
-                shape = monitor.height, monitor.width
-            self.bridge.close()
-            self.bridge.device = FakeSLMController(shape) if self.simulated else SLMController(shape, self.slm_config)
-            self.bridge.initialize()
+                self._connect_dvi()
             dialog.accept()
 
         def camera_close():
@@ -395,13 +399,18 @@ class MainWindow(W.QMainWindow):
                 self._submit('Disconnect camera', lambda task: self.workflow.camera.close())
             dialog.accept()
 
+        self.receiver.settings(body, tcp_settings)
+        actions = W.QGridLayout()
+        body.addLayout(actions)
         for name, action in [('Connect / apply camera settings', camera_connect),
                              ('Disconnect camera', camera_close), ('Refresh cameras', refresh_cameras),
-                             ('Connect / apply SLM settings', slm_connect), ('Disconnect SLM', self.bridge.close),
+                             ('Connect SLM (DVI)', slm_connect), ('Disconnect SLM', self.bridge.close),
                              ('Refresh screens', refresh_screens),
-                             ('Request SLM low noise', self.bridge.set_slm_low_noise),
                              ('Save settings', save_settings)]:
-            self._button(name, action, body)
+            button = W.QPushButton(name)
+            button.clicked.connect(lambda checked, fn=action: self._guard(fn))
+            index = actions.count()
+            actions.addWidget(button, index//2, index%2)
         # Dialog widgets are temporary and do not participate in the main window busy state.
         del self._controls[original_controls:]
         dialog.exec_()
@@ -422,7 +431,7 @@ class MainWindow(W.QMainWindow):
     def _save_defaults(self):
         """Remember visible numerical inputs without changing any experiment preset."""
         values = {
-            'base_config': self._base_config.snapshot(),
+            'base_config': self._base_config.snapshot(), 'scan': self.scan_settings,
             'zernike': self._zernike,
             'target_fields': {key: entry.text() for key, entry in self.target_fields.items()},
             'target_vectors': {key: entry.text() for key, entry in self.target_vectors.items()},
@@ -455,19 +464,22 @@ class MainWindow(W.QMainWindow):
             try:
                 devices = json.loads(settings.value('devices', '{}'))
                 self.camera_config = CameraConfig(**devices.get('camera', asdict(self.camera_config)))
-                self.slm_config = SLMConfig(**devices.get('slm', asdict(self.slm_config)))
+                self.slm_config = SLMConfig(backend='opencv', monitor_index=devices.get('slm', {}).get('monitor_index'))
             except (TypeError, ValueError):
                 pass  # Device preferences are independent of the Optimize controls.
         try:
             values = json.loads(settings.value('simulated_controls' if self.simulated else 'controls', '{}'))
             if 'base_config' in values:
-                base = values['base_config']
+                base = without_retired_fields(values['base_config'])
                 for key in ('hardware_shape', 'pixel_pitch_m', 'array_shape', 'mask_radii',
                             'steering_deg', 'phase_offsets_deg', 'output_spacing_m', 'hg_order'):
                     if base.get(key) is not None:
                         base[key] = tuple(base[key])
                 self._set_config(RunConfig(**base))
             self._load_gui_options(values)
+            self.scan_settings = values.get('scan')
+            if self.scan_settings:
+                self.scan_generation_status.setText(self.scan_settings['task_name'])
             for key, value in values.get('target_fields', {}).items():
                 if key in self.target_fields:
                     self.target_fields[key].setText(value)
@@ -852,8 +864,10 @@ class MainWindow(W.QMainWindow):
         button.setObjectName('calibrationAdvancedSettings')
         self._button('Preview Scan', self._preview_calibration, stages).setObjectName('previewCalibration')
         stages.addSpacing(12)
-        self._button('Generate SLM Phase', self._prepare_calibration, stages).setObjectName('prepareCalibration')
-        self._button('Camera Scan', self._capture_calibration, stages).setObjectName('captureCalibration')
+        prepare = self._button('Generate SLM Phase', self._prepare_calibration, stages)
+        prepare.setObjectName('prepareCalibration')
+        capture = self._button('Recapture Saved Scan', self._capture_calibration, stages)
+        capture.setObjectName('captureCalibration')
         self._button('Analyze Scan', self._analyze_calibration, stages).setObjectName('analyzeCalibration')
         folders, analysis = self._forms(panel, 2)
         self.cal_capture_folder = self._path(folders, 'Camera scan folder', directory=True)
@@ -873,6 +887,7 @@ class MainWindow(W.QMainWindow):
 
         def update_mode(kind):
             reference = kind == 'Reference beam'
+            prepare.setText('Run Reference Scan' if reference else 'Run Block Scan')
             region_label.setText(
                 'Region [width, height] (FFT px)' if reference else 'Region [width, height] (SLM px)')
             waist_label.setVisible(reference)
@@ -914,12 +929,38 @@ class MainWindow(W.QMainWindow):
         self.optimization_name.setText(config.name)
         self.output.setText(config.output_root or str(OPTIMIZATION_ROOT))
 
-    def _import_preset(self, path):
+    def _import_preset(self, path, *, remote=False):
         """Read a preset once and replace the panel state with its values."""
-        config = load_preset(path)
-        extra = read_settings(path).get('gui', {}) if Path(path).is_file() else {}
+        raw = read_settings(path) if Path(path).is_file() else {}
+        extra = raw.get('gui', {})
+        scan = extra.get('scan')
+        if scan:
+            values = expand(raw)
+            values.pop('gui')
+            config = load_preset(path, overrides=values)
+        else:
+            config = load_preset(path)
+        if remote or scan:
+            if not isinstance(config.description, str) or not isinstance(config.name, str):
+                raise ValueError('Invalid preset name or description')
+            _spot_layout(config)
+            corrections = load_corrections(config)
+            if config.evaluation_target is not None:
+                from .experiment_workflow import _evaluation_config
+                load_corrections(_evaluation_config(config))
+            if extra.get('zernike'):
+                zernike_phase((2, 2), extra['zernike'], 1)
+            if scan:
+                build_scan_points(config, corrections, scan['kind'], **scan_values(scan))
+        if remote:
+            # A network preset must never redirect the host output directory.
+            config = replace(config, output_root=self.output.text().strip() or str(OPTIMIZATION_ROOT))
         self._set_config(config)
         self._load_gui_options(extra)
+        self.receiver.detach()
+        self.scan_settings = scan
+        self.scan_generation_status.setText(
+            f"{scan['kind'].title()} scan | {scan['count']} | {scan['task_name']}" if scan else '')
         if hasattr(self, 'status'):
             self._save_defaults()
 
@@ -934,7 +975,7 @@ class MainWindow(W.QMainWindow):
             self._import_preset(path)
             self.status.setText(f'Loaded {path}')
 
-    def _preset_values(self):
+    def _preset_values(self, *, include_scan=True):
         """Serialize current values and preserve correction paths when the JSON moves."""
         config = self._config()
         load_corrections(replace(config, corrections={key: config.corrections[key] for key in VECTOR_FIELDS
@@ -945,7 +986,12 @@ class MainWindow(W.QMainWindow):
         if config.evaluation_target is not None:
             values['evaluation_target']['corrections'] = resolved_correction_sources(
                 config.evaluation_target['corrections'], config.preset_dir)
-        return {**values, 'gui': {'zernike': self._zernike}}
+        values['name'] = validate_task_name(self.optimization_name.text())
+        values['gui'] = {'zernike': self._zernike}
+        if include_scan and self.scan_settings:
+            values['gui']['scan'] = self.scan_settings
+            return portable(values)
+        return values
 
     def _export_preset(self):
         """Write the current panel and advanced settings to the selected JSON file."""
@@ -984,6 +1030,8 @@ class MainWindow(W.QMainWindow):
 
     def _usb_scan_page(self):
         """Build USB preload and trigger controls above the ordered file table."""
+        self._dvi_verified = False
+        self._pending_dvi = None
         self.usb_controller = USBScan()
         self.usb_listener = TriggerServer(self.usb_controller)
         self.usb_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='usb-scan')
@@ -1041,7 +1089,7 @@ class MainWindow(W.QMainWindow):
         actions = W.QHBoxLayout()
         grid.addLayout(actions, 2, 0, 1, 6)
         for text, operation in (
-                ('Connect USB', self._usb_connect), ('Enable USB / Reboot', self._usb_enable_usb),
+                ('Connect USB', self._usb_connect),
                 ('Upload BMPs', self._usb_upload), ('Display selected', self._usb_select),
                 ('Next', self._usb_next), ('Arm triggers', self._usb_arm),
                 ('Stop triggers', self._usb_stop), ('Disconnect USB', self._usb_disconnect)):
@@ -1069,8 +1117,7 @@ class MainWindow(W.QMainWindow):
         self.usb_port.setToolTip('TCP listening port; use the same port on the ARTIQ host.')
         self.usb_repeat.setToolTip('Return to the first image when advancing past the last image.')
         for name, tip in {
-                'Connect USB': 'Open the USB controller and read its serial and mode; close existing DVI control first.',
-                'Enable USB / Reboot': 'Switch from DVI to USB mode and reboot. Reconnect after the controller restarts.',
+                'Connect USB': 'Close DVI display and connect. DVI controllers reboot into USB automatically.',
                 'Upload BMPs': 'Upload BMPs in filename order, overwriting consecutive slots. Does not select an image.',
                 'Display selected': 'Display the selected table entry from controller memory.',
                 'Next': 'Display the next image in filename order. After uploading, the first click selects index 0.',
@@ -1078,7 +1125,7 @@ class MainWindow(W.QMainWindow):
                                 'Send NEXT or SELECT <index>, followed by a newline. '
                                 'OK confirms the USB command returned; allow optical settling before exposure.',
                 'Stop triggers': 'Close the TCP listener and its client connections; retain the USB connection.',
-                'Disconnect USB': 'Stop triggers and release USB. Reconnect and upload again before use.',
+                'Disconnect USB': 'Release the SDK connection. The controller stays in its current mode.',
         }.items():
             self.usb_buttons[name].setToolTip(tip)
         self.usb_status.setToolTip('Last SDK call measures the USB selection command, not optical settling time.')
@@ -1142,18 +1189,47 @@ class MainWindow(W.QMainWindow):
         self.usb_future = self.usb_executor.submit(operation)
         self._usb_update_buttons()
 
+    def _connect_dvi(self):
+        """Check DVI mode on the USB worker before opening the OpenCV window."""
+        config = self.slm_config
+        monitor = next((m for m in list_monitors() if m.index == config.monitor_index), None)
+        if monitor is None:
+            raise ValueError('Select a detected SLM screen before connecting')
+        self.bridge.close()
+        self._dvi_verified = False
+        folder, count, index = self.usb_dll_folder.text(), self.usb_count.value(), self.usb_index.value()
+        self.usb_cancel.clear()
+
+        def check_mode():
+            """Only an unavailable initial USB connection permits unverified DVI."""
+            try:
+                self.usb_controller.connect_mode(folder, count, index, target_mode=0, cancel=self.usb_cancel)
+            except USBUnavailable as error:
+                return str(error)
+            self.usb_controller.close()
+            return None
+
+        self._pending_dvi = (config, monitor)
+        self.status.setText('Checking DVI mode; switching and rebooting if needed...')
+        self._usb_submit(check_mode, 'Checking DVI mode...')
+
+    def _open_dvi(self, config, monitor, warning):
+        """Initialize OpenCV on the GUI thread after the SDK connection closes."""
+        if monitor not in list_monitors():
+            raise RuntimeError('Display configuration changed; refresh screens and reconnect')
+        self.bridge.device = SLMController((monitor.height, monitor.width), config)
+        self.bridge.initialize()
+        self._dvi_verified = warning is None
+        self.status.setText('DVI mode confirmed' if not warning else f'DVI (unverified): {warning}')
+
     def _usb_connect(self):
         """Release DVI control before opening the requested USB controller."""
         self._check_usb_connection()
         folder, count, index = self.usb_dll_folder.text(), self.usb_count.value(), self.usb_index.value()
-        self._usb_submit(lambda: self.usb_controller.connect(folder, count, index), 'Connecting USB…')
-
-    def _usb_enable_usb(self):
-        """Ask before rebooting the controller into USB mode."""
-        answer = W.QMessageBox.question(self, 'Enable USB mode',
-                                       'Reboot the controller into USB mode? Reconnect after it restarts.')
-        if answer == W.QMessageBox.Yes:
-            self._usb_submit(self.usb_controller.enable_usb, 'Rebooting; reconnect after USB re-enumeration…')
+        self.usb_cancel.clear()
+        self._usb_submit(
+            lambda: self.usb_controller.connect_mode(folder, count, index, target_mode=1, cancel=self.usb_cancel),
+            'Connecting USB; switching mode and reconnecting if needed...')
 
     def _usb_upload(self):
         """Validate and preload the current folder in filename order."""
@@ -1199,11 +1275,7 @@ class MainWindow(W.QMainWindow):
         """Stop triggers and release USB on the background worker."""
         def disconnect():
             self.usb_listener.stop()
-            if self.usb_controller.status()['mode'] == 1:
-                self.usb_controller.enable_dvi()
-            else:
-                self.usb_controller.close()
-
+            self.usb_controller.close()
         self._usb_submit(disconnect, 'Disconnecting USB…')
 
     def _usb_update_buttons(self, *_):
@@ -1223,7 +1295,6 @@ class MainWindow(W.QMainWindow):
         manual = self.usb_mode.currentIndex() == 0
         enabled = {
             'Connect USB': not connected, 'Disconnect USB': connected,
-            'Enable USB / Reboot': connected and state['mode'] == 0,
             'Upload BMPs': connected and state['mode'] == 1 and not armed,
             'Display selected': ready and manual and not armed,
             'Next': ready and manual and not armed,
@@ -1243,12 +1314,17 @@ class MainWindow(W.QMainWindow):
             if not self.usb_future.done():
                 return
             future, self.usb_future = self.usb_future, None
+            pending, self._pending_dvi = self._pending_dvi, None
             try:
-                future.result()
+                result = future.result()
+                if pending and not self.usb_closing:
+                    self._open_dvi(*pending, result)
                 if not self.usb_closing:
                     self.usb_message.setText('USB operation completed')
             except Exception as error:
                 self.usb_message.setText(f'{type(error).__name__}: {error}')
+                if pending:
+                    self.status.setText(f'DVI connection failed: {error}')
             if self.usb_closing:
                 self.usb_executor.shutdown(wait=False)
                 self.usb_timer.stop()
@@ -1256,6 +1332,7 @@ class MainWindow(W.QMainWindow):
                 if self._closing and self._can_close:
                     self.close()
                 return
+            self._device_status()
         state = self.usb_controller.status()
         mode = {0: 'DVI', 1: 'USB'}.get(state['mode'], '--')
         current = state['current_index']
@@ -1345,8 +1422,7 @@ class MainWindow(W.QMainWindow):
         form = W.QFormLayout(pane)
         scroll.setWidget(pane)
         config = self._base_config
-        omit = {*TARGET_FIELDS, 'pitch', 'waist_scale', 'mode', 'output_root', 'preset_dir', 'evaluation_target',
-                'first_round', 'target_loss', 'patience'}
+        omit = {*TARGET_FIELDS, 'pitch', 'waist_scale', 'mode', 'output_root', 'preset_dir', 'evaluation_target'}
         advanced = {k: v for k, v in config.snapshot().items() if k not in omit}
         if advanced['corrections']:
             advanced['corrections'] = {k: v for k, v in advanced['corrections'].items() if k not in VECTOR_FIELDS}
@@ -1766,11 +1842,50 @@ class MainWindow(W.QMainWindow):
         for entry in (start_rc, nx, ny, dx, dy, a0, da, n):
             entry.textChanged.connect(reset)
         preview_button.clicked.connect(prepare)
+        if self.scan_settings:
+            scan = self.scan_settings
+            task_name.setText(scan['task_name'])
+            kind.setCurrentText(scan['kind'].title())
+            if scan['kind'] == 'position':
+                start_rc.setText(json.dumps(scan['start']))
+                for field, value in zip((nx, ny, dx, dy), (*scan['count'], *scan['step'])):
+                    field.setText(str(value))
+            else:
+                beam.setCurrentIndex(scan['beam_id'])
+                for field, key in zip((a0, da, n), ('start', 'step', 'count')):
+                    field.setText(str(scan[key]))
+
+        def export_scan():
+            """Save the previewed scan together with its optimization inputs."""
+            prepare()
+            if pending:
+                name, values, _ = pending
+                content = self._preset_values(include_scan=False)
+                content['gui']['scan'] = dict(kind=name, task_name=validate_task_name(task_name.text()), **values)
+                path = self._file('Export scan', 'JSON (*.json)', save=True)
+                if path:
+                    write_json(path, portable(content))
+
+        def import_scan():
+            """Reopen the dialog with the imported base configuration."""
+            path = self._file('Import scan', 'JSON (*.json)')
+            if path:
+                if not read_settings(path).get('gui', {}).get('scan'):
+                    raise ValueError('Select a scan preset')
+                self._import_preset(path)
+                dialog.reject()
+                QTimer.singleShot(0, lambda: self._guard(self._start_parameter_scan))
+
+        for title, action in [('Import preset', import_scan), ('Export preset', export_scan)]:
+            button = buttons.addButton(title, W.QDialogButtonBox.ActionRole)
+            button.clicked.connect(lambda checked, fn=action: self._guard(fn))
         reset()
         if dialog.exec_() == W.QDialog.Accepted and pending:
             name, values, points = pending
             zernike = tuple(self._zernike)
             label = validate_task_name(task_name.text())
+            self.scan_settings = dict(kind=name, task_name=label, **values)
+            self.receiver.begin()
             self._submit('Generate parameter scan', lambda task: generate_scan(
                 name, points, task=task, root=SCAN_ROOT, inputs=values, base_config=config, zernike=zernike,
                 task_name=label),
@@ -2236,6 +2351,7 @@ class MainWindow(W.QMainWindow):
             'scan_settle': ('Optical settling time (s)', 'Wait after each SLM pattern change'),
             'scan_discard': ('Discard buffered frames', 'Buffered frames skipped after changing each pattern'),
         })
+        fields.pop('scan_repeats', None)
         integer_fields = {'radius', 'min_overlap', 'scan_repeats', 'scan_discard'}
         float_fields = {'min_modulation', 'scan_settle', 'curvature_response', 'max_curvature_rms'}
         path_labels = {'block_slm_calibration': 'Load existing SLM correction NPY',
@@ -2463,20 +2579,19 @@ class MainWindow(W.QMainWindow):
     def _calibration_capture_settings(self, options):
         """Resolve and freeze calibration timing independently of Measurement."""
         timing = {**self._calibration_defaults(), **options}
-        return CaptureSettings(timing['scan_repeats'], timing['scan_settle'], timing['scan_discard'])
+        return CaptureSettings(1, timing['scan_settle'], timing['scan_discard'])
 
     def _prepare_calibration(self):
         config, grid, options, zernike = self._calibration_inputs()
         settings = self._calibration_capture_settings(options)
         name = validate_task_name(self.cal_name.text() or self.scan_kind.currentText().lower().replace(' ', '_'))
         self.workflow.last_calibration_dir = None
-        self._submit('Generate SLM Phase', lambda task: prepare_calibration(
-            self.workflow, config, grid, settings, options, task=task, zernike=zernike, task_name=name),
-            self._calibration_prepared)
+        def acquire_scan(task):
+            root = prepare_calibration(self.workflow, config, grid, settings, options,
+                                       task=task, zernike=zernike, task_name=name)
+            return capture_calibration(self.workflow, root, task=task)
 
-    def _calibration_prepared(self, path):
-        self.cal_capture_folder.setText(str(path))
-        self._show_calibration_results(path)
+        self._submit('Camera Scan', acquire_scan, self._calibration_captured)
 
     def _capture_calibration(self):
         path = self.cal_capture_folder.text().strip()
@@ -2564,7 +2679,7 @@ class MainWindow(W.QMainWindow):
         roles = [f'Point {number} / {angle}°' for angle in ANGLES]
         if any(role not in means for role in roles):
             raise ValueError('This point does not have a complete camera triplet')
-        frames = np.stack([np.load(means[role], allow_pickle=False) for role in roles])
+        frames = np.stack([load_calibration_image(means[role]) for role in roles])
         phase, modulation, _ = phasemap_3step(frames)
         self._plot(self.cal_canvas, [(role, frame, 'gray') for role, frame in zip(roles, frames)]
                    + [('Relative phase (rad)', phase, 'coolwarm'), ('Modulation', modulation, 'viridis')])
@@ -2639,6 +2754,8 @@ class MainWindow(W.QMainWindow):
 
     def _done(self, name, value):
         """Finish the UI transition and render the result."""
+        if name == 'Generate parameter scan':
+            self._guard(lambda: self.receiver.finish(value))
         self.status.setText(f'{name} finished')
         completion, self._completion = self._completion, None
         if completion and not self._closing:
@@ -2647,6 +2764,8 @@ class MainWindow(W.QMainWindow):
     def _failed(self, name, error):
         """Show the failure and discard the pending GUI update."""
         self._completion = None
+        if name == 'Generate parameter scan':
+            self._guard(lambda: self.receiver.finish(error=str(error)))
         self.status.setText(f'{name}: {error}')
         if name in ('Generate SLM Phase', 'Camera Scan') and self.workflow.last_calibration_dir:
             self._guard(lambda: self._show_calibration_results(self.workflow.last_calibration_dir))
@@ -2709,6 +2828,7 @@ class MainWindow(W.QMainWindow):
         event.ignore()
         if not self._closing:
             self._closing = True
+            self.receiver.stop()
             self._usb_shutdown()
             for widget in self._controls:
                 widget.setEnabled(False)

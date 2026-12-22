@@ -8,10 +8,19 @@ by its returned USB board index and head serial. The existing DVI display window
 is closed before opening USB control. Selecting USB mode requires a reboot and
 reconnection; preload after reconnecting.
 
+## DVI display
+
+Disconnect USB Scan before choosing Device Settings > Connect SLM (DVI).
+The GUI uses the USB Scan board settings to check and, if needed, switch to
+DVI mode. It releases USB before opening OpenCV. With no USB device or SDK
+the display opens as DVI (unverified). A failed switch stops the connection.
+Mode verification does not test the DVI video signal.
+
 ## Upload and manual selection
 
-1. Connect the USB controller. Use Enable USB / Reboot if its mode is DVI, then
-   reconnect after the device appears again.
+1. Connect USB reads the mode. In DVI mode it switches to USB, reboots once,
+   and retries the connection for about 15 seconds, checking the serial and mode.
+   Disconnect USB and GUI shutdown release the SDK without restoring DVI mode.
 2. Browse to a folder containing encoded grayscale BMPs. Only files directly in
    that folder are included, sorted case-insensitively by filename. Use zero-padded
    names such as `000.bmp`, `001.bmp`. Lexical order puts `10.bmp` before `2.bmp`.

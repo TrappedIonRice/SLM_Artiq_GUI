@@ -40,7 +40,6 @@ class RunConfig:
     seed: int = 42  # Random seed for phase initialization.
     seed_strategy: str = 'mixed'  # Initialition recipes.
     seed_curve: float = 0.005  # Reference scale for curvature noise.
-    first_round: bool = True  # Used by the historical iteration-based optimizers.
     target_overlap: float = field(default=.001, kw_only=True)  # Stage 2 applies at or below this loss.
     stage2_overlap_weight: float = field(default=1., kw_only=True)
     stage2_local_weight: float = field(default=5., kw_only=True)
@@ -48,8 +47,6 @@ class RunConfig:
     stage2_phase_weight: float = field(default=10., kw_only=True)
     learning_rate: float = 0.002  # Adam learning rate.
     max_steps: int = 6000  # Requested upper bound on Adam updates.
-    target_loss: float = 0.001  # Overlap stop threshold for the historical optimizers.
-    patience: int = 6000  # Secondary step cap for the historical optimizers.
     record_every: int = 100  # Interval between regular loss records in steps.
     device: str = 'auto'  # Torch device. Auto selects CUDA when available and CPU otherwise.
     dtype: str = 'float32'  # Torch floating-point precision for optimization.
@@ -101,6 +98,12 @@ class RunConfig:
         return asdict(self)
 
 
+def without_retired_fields(values):
+    """Copy serialized configuration while dropping known historical fields."""
+    retired = {'curvature_factors', 'stage2_start_iteration', 'first_round', 'target_loss', 'patience'}
+    return {key: value for key, value in values.items() if key not in retired}
+
+
 def load_preset(name_or_path, *, overrides=None) -> RunConfig:
     """Load a JSON preset by name or path, then apply explicit overrides.
 
@@ -119,9 +122,8 @@ def load_preset(name_or_path, *, overrides=None) -> RunConfig:
             path = Path(sys.prefix)/'share/slm-optimization/presets'/path.name
     values = json.loads(path.read_text(encoding='utf-8'))
     values.pop('gui', None)  # Optional presentation and simulation settings written by the GUI.
-    values.pop('curvature_factors', None)  # Discard the retired field when reading historical presets.
-    values.pop('stage2_start_iteration', None)
     values.update(overrides or {})
+    values = without_retired_fields(values)
     unknown = values.keys() - {f.name for f in fields(RunConfig)}
     if unknown:
         raise ValueError(f'unknown configuration fields: {sorted(unknown)}')
@@ -143,7 +145,7 @@ def validate_config(config: RunConfig) -> None:
         value = getattr(config, name)
         if len(value) != 2 or any(not isinstance(n, int) or n <= 0 for n in value):
             raise ValueError(f'{name} must contain two positive integers')
-    for name in ('pad_factor', 'max_steps', 'record_every', 'patience', 'repeats', 'waist_reference_rows'):
+    for name in ('pad_factor', 'max_steps', 'record_every', 'repeats', 'waist_reference_rows'):
         n = getattr(config, name)
         if not isinstance(n, int) or n <= 0:
             raise ValueError(f'{name} must be a positive integer')
@@ -181,8 +183,8 @@ def validate_config(config: RunConfig) -> None:
         raise ValueError('steering_deg must lie strictly between -90 and 90')
     if not config.phase_offsets_deg or not all(math.isfinite(v) for v in config.phase_offsets_deg):
         raise ValueError('phase_offsets_deg must contain finite values')
-    if not all(math.isfinite(v) for v in (config.curvature, config.seed_curve, config.target_loss)):
-        raise ValueError('curvature, seed_curve and target_loss must be finite')
+    if not all(math.isfinite(v) for v in (config.curvature, config.seed_curve)):
+        raise ValueError('curvature and seed_curve must be finite')
     for name in ('input_width', 'waist_scale', 'waist_reference_beam', 'learning_rate', 'wavelength_m'):
         if not math.isfinite(getattr(config, name)) or getattr(config, name) <= 0:
             raise ValueError(f'{name} must be positive and finite')

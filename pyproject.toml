@@ -22,15 +22,16 @@ gui = ["PyQt5>=5.15"]
 hardware-display = ["opencv-python>=4.8,<4.12", "screeninfo>=0.8"]
 
 [project.scripts]
-slm-optimize = "start_SLM:main"
+slm-optimize = "test_SLM_optimize:main"
 
 [project.gui-scripts]
+slm-presets = "remote_control.client:main"
 slm-gui = "GUI.launch_gui:main"
 
 [tool.setuptools]
-packages = ["slm_optimization", "data_processing", "hardware_control", "GUI", "usb_scan"]
-py-modules = ["start_SLM"]
-package-dir = {"" = "test", slm_optimization = "slm_optimization", data_processing = "data_processing", hardware_control = "hardware_control", GUI = "GUI", usb_scan = "usb_scan"}
+packages = ["slm_optimization", "data_processing", "hardware_control", "GUI", "usb_scan", "remote_control"]
+py-modules = ["test_SLM_optimize"]
+package-dir = {"" = "test", slm_optimization = "slm_optimization", data_processing = "data_processing", hardware_control = "hardware_control", GUI = "GUI", usb_scan = "usb_scan", remote_control = "remote_control"}
 
 [tool.setuptools.package-data]
 usb_scan = ["DLL/*.dll", "README.md"]

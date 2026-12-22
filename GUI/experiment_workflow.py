@@ -604,8 +604,10 @@ class ExperimentWorkflow:
             self.camera.stop_continue()
 
     def _capture(self, patterns, settings, directory, task, *, provenance=None, archive_means=False, dwell_s=0.,
-                 optical_field=None, phase_steps=None, measurement=False, buffered_frames=None):
+                 optical_field=None, phase_steps=None, measurement=False, buffered_frames=None, camera_only_names=None):
         """Display and archive each group; mark interrupted captures incomplete."""
+        if camera_only_names is not None and settings.repeats != 1:
+            raise ValueError('Block calibration captures one frame per phase')
         task.check()
         if not (self.camera and self.camera.connected and self.slm and self.slm.connected):
             raise RuntimeError('Connect both camera and SLM before acquiring')
@@ -626,7 +628,7 @@ class ExperimentWorkflow:
                 task.check()
                 if isinstance(frame, Path):
                     frame = _encoded(np.load(frame, allow_pickle=False)[None], self.slm.shape, 1)[0]
-                elif buffered_frames is None:
+                elif buffered_frames is None and camera_only_names is None:
                     if measurement:
                         Image.fromarray(frame).save(directory/f'pattern_{i:04}.bmp')
                     else:
@@ -646,6 +648,19 @@ class ExperimentWorkflow:
                 for sample in range(settings.repeats):
                     task.check()
                     result = self.camera.acquire_continue()
+                    if camera_only_names is not None:
+                        path = camera_only_names[role]
+                        temporary = directory/('temp_'+path)
+                        try:
+                            encoding = _save_camera_bmp(temporary, result.image)
+                            temporary.replace(directory/path)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                        metadata.append({**result.metadata, 'file': path, 'bmp_encoding': encoding})
+                        group['mean'] = path
+                        group['bmp_encoding'] = encoding
+                        write_json(directory/'capture.json', index)
+                        continue
                     path = f'raw_{i:04}_{sample:03}.{ "bmp" if measurement else "npy"}'
                     encoding = (_save_camera_bmp(directory/path, result.image)
                                 if buffered_frames is None and measurement else None)
@@ -655,6 +670,9 @@ class ExperimentWorkflow:
                     metadata.append({**result.metadata, 'file': path, **({'bmp_encoding': encoding} if encoding else {})})
                     if buffered_frames is None:
                         write_json(directory/'capture.json', index)
+                if camera_only_names is not None:
+                    task.progress(i+1, len(camera_only_names), role)
+                    continue
                 mean = calculate_average_image(acquired)
                 if buffered_frames is not None:
                     buffered_frames.append(acquired)

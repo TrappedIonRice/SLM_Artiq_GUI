@@ -308,11 +308,11 @@ def optimize_phase(problem, config, *, initial_phase=None, observer=None, cancel
         Arrays are CPU NumPy; history and both sets of metrics are recorded separately.
     """
     return _optimize_phase(problem, config, initial_phase=initial_phase, observer=observer,
-                           prepare=_prepare, loss_fn=compute_loss, legacy_stopping=False, cancel_check=cancel_check)
+                           prepare=_prepare, loss_fn=compute_loss, cancel_check=cancel_check)
 
 
 def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_fn,
-                    legacy_stopping=True, cancel_check=None):
+                    cancel_check=None):
     """Run the shared Adam loop with a preparation function and loss implementation."""
     if initial_phase is None:
         initial_phase, meta = make_initial_phase(problem, config, rng=np.random.default_rng(config.seed))
@@ -327,8 +327,7 @@ def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_f
                          dtype=data.amplitude.dtype, requires_grad=True)
     optimizer = torch.optim.Adam([phase], lr=config.learning_rate)
     history = []
-    limit = min(config.max_steps, config.patience) if legacy_stopping else config.max_steps
-    for step in range(limit):
+    for step in range(config.max_steps):
         if cancel_check is not None:
             cancel_check()
         optimizer.zero_grad()
@@ -338,14 +337,11 @@ def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_f
             raise FloatingPointError('non-finite optimization loss')
         losses['total'].backward()
         optimizer.step()
-        stop = legacy_stopping and losses['overlap'].item() < config.target_loss
-        if (step+1) % config.record_every == 0 or stop or step+1 == limit:
+        if (step+1) % config.record_every == 0 or step+1 == config.max_steps:
             row = {'step': step+1, **{k: v.detach().item() for k, v in losses.items()}}
             history.append(row)
             if observer is not None:
                 observer(step+1, row.copy())
-        if stop:
-            break
     with torch.no_grad():
         final = _forward(data.amplitude, phase).cpu().numpy().copy()
     reported = field.detach().cpu().numpy().copy()

@@ -49,8 +49,13 @@ def build_scan_points(config, corrections, kind, *, start, count, step, beam_id=
         if (nx > 1 and dx == 0) or (ny > 1 and dy == 0):
             raise ValueError('A scanned axis needs a nonzero increment')
         sources = {k: v for k, v in config.corrections.items() if k not in ('spot_amplitude', 'spot_phase', 'beam_width')}
-        config = replace(config, mode='tem00', hg_order=(0, 0), array_shape=(1, 1),
-                         angles_deg=None, corrections=sources)
+        # Move a single probe, preserving its mode, orders and rotation.
+        angles = config.angles_deg
+        if angles is not None and len(angles) != 1:
+            if len(set(angles)) != 1:
+                raise ValueError('Specify one common angle for the moving probe')
+            angles = angles[:1]
+        config = replace(config, array_shape=(1, 1), angles_deg=angles, corrections=sources)
         corrections = replace(corrections, spot_amplitude=None, spot_phase=None, beam_width=None)
         points = []
         for iy, ix in np.ndindex(ny, nx):
@@ -111,6 +116,16 @@ def _save_summary(root, manifest):
                 data['scanned_peak'] = beams[entry['request'].get('beam_id', 0)]['peak']
             writer.writerow({key: data.get(key) for key in columns})
     temp.replace(root/'results.csv')
+
+
+def _save_factors(root, manifest):
+    """Keep unavailable estimates blank and distinguish intensity from field amplitude."""
+    with (root/'input_factors.csv').open('w', encoding='utf8', newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['step', 'normalized_input_intensity', 'normalized_input_amplitude'])
+        for entry in manifest['steps']:
+            value = entry.get('normalized_input_intensity')
+            writer.writerow([entry['step'], value, None if value is None else np.sqrt(value)])
 
 
 def _beam_peaks(result, cfg):
@@ -240,6 +255,7 @@ def generate_scan(kind, points, *, task, root=SCAN_ROOT, inputs=None, base_confi
         raise
     finally:
         _equalize(folder, manifest)
+        _save_factors(folder, manifest)
         _save_manifest(folder, manifest)
         _save_summary(folder, manifest)
     return folder

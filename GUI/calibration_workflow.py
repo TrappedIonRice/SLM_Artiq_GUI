@@ -2,23 +2,24 @@
 from dataclasses import asdict, replace
 from datetime import datetime
 from hashlib import file_digest
-from itertools import count
 import json
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
+from PIL import Image
 
 from data_processing.calibration import (fit_scan_curvature, process_slm_scan, reference_scan_patches,
                                          stitch_scan_patches)
 from slm_optimization.interfaces import load_corrections
-from slm_optimization.optics import _spot_layout, steering_frequency
+from slm_optimization.optics import _spot_layout, build_problem, steering_frequency
 from slm_optimization.result_paths import CALIBRATION_ROOT, create_task_directory
-from slm_optimization.workflow import _encode_phase, run_once
+from slm_optimization.optimization import optimize_phase
+from slm_optimization.workflow import _encode_phase, postprocess_phase
 
 from .experiment_workflow import _radians, block_scan_patterns, write_json, zernike_phase
 from .experiment_workflow import CaptureSettings, read_settings
-from slm_optimization.config import RunConfig
+from slm_optimization.config import RunConfig, without_retired_fields
 
 
 ANGLES = (0, 120, 240)
@@ -166,59 +167,29 @@ def _block_roi(config, options, shape):
     return _roi([lo[0], hi[0], lo[1], hi[1]], shape)
 
 
-def _prepare_patterns(config, data, grid, points, root, task, *, zernike, signal_mask, block_slope=None):
-    """Prepare each triplet on disk so acquisition never holds a full scan in memory."""
-    directory = root/'slm_phase'
-    if grid['kind'] == 'slm':
-        patterns = block_scan_patterns(config, grid['reference'], [point['center'] for point in points],
-                                       lut=data.lut, block_size=grid['block_size'], slope=block_slope,
-                                       phase_correction=data.slm_phase)
-    else:
-        if zernike:
-            correction = zernike_phase(config.hardware_shape, zernike, config.crop_size/2)
-            data = replace(data, slm_phase=data.slm_phase+correction)
-        scale = grid['waist'][0]/config.waist_row_px_per_scale
-        normalized_waists = np.asarray(grid['waist'])/config.shape
-        width_ratio = normalized_waists[1]/normalized_waists[0]
-        if not np.isclose(width_ratio, 1.):
-            data = replace(data, beam_width=np.tile([width_ratio, 1.], (2, 1)))
-        geometry = replace(config, mode='tem00', array_shape=(1, 2), angles_deg=None, waist_scale=scale,
-                           output_root=str(directory/'optimization'), evaluation_target=None)
-
-    for index, point in enumerate(points):
+def _reference_patterns(config, data, grid, points, task, *, zernike, signal_mask):
+    """Optimize one reference probe and stream its three encoded frames."""
+    if zernike:
+        correction = zernike_phase(config.hardware_shape, zernike, config.crop_size/2)
+        data = replace(data, slm_phase=data.slm_phase+correction)
+    scale = grid['waist'][0]/config.waist_row_px_per_scale
+    normalized_waists = np.asarray(grid['waist'])/config.shape
+    width_ratio = normalized_waists[1]/normalized_waists[0]
+    if not np.isclose(width_ratio, 1.):
+        data = replace(data, beam_width=np.tile([width_ratio, 1.], (2, 1)))
+    geometry = replace(config, mode='tem00', array_shape=(1, 2), angles_deg=None, waist_scale=scale,
+                       evaluation_target=None)
+    for point in points:
         task.check()
-        paths = [directory/f'point_{index:04}_{angle:03}.npy' for angle in ANGLES]
-        if grid['kind'] == 'slm':
-            frames = [next(patterns) for _ in ANGLES]
-        elif not all(path.is_file() for path in paths):
-            offset = (np.asarray(point['center'])/config.shape).tolist()
-            candidate = replace(geometry, positions=[[0., 0.], offset])
-            point_name = f'point_{index:04}'
-            phase_path = directory/f'{point_name}_phase.npy'
-            if phase_path.is_file():
-                phase = np.load(phase_path, allow_pickle=False)
-            else:
-                # Keep any interrupted run's diagnostics if this point needs a fresh attempt.
-                run_name = point_name
-                for attempt in count(1):
-                    if not (Path(candidate.output_root)/run_name).exists():
-                        break
-                    run_name = f'{point_name}_retry_{attempt:02}'
-                result = run_once(candidate, corrections=data, cancel_check=task.check, run_name=run_name)
-                phase = result.products['export_phase']
-                temporary = phase_path.with_suffix('.tmp.npy')
-                np.save(temporary, phase, allow_pickle=False)
-                temporary.replace(phase_path)
-            frames = [_encode_phase(phase+np.deg2rad(angle)*signal_mask, candidate, data.lut)
-                      for angle in ANGLES]
-        else:
-            frames = []
-        for path, frame in zip(paths, frames):
-            if not path.is_file():
-                temporary = path.with_suffix('.tmp.npy')
-                np.save(temporary, frame, allow_pickle=False)
-                temporary.replace(path)
-        task.progress(index+1, len(points), 'Prepare scan patterns')
+        offset = (np.asarray(point['center'])/config.shape).tolist()
+        candidate = replace(geometry, positions=[[0., 0.], offset])
+        problem = build_problem(candidate, corrections=data)
+        result = optimize_phase(problem, candidate, cancel_check=task.check)
+        task.check()
+        phase = postprocess_phase(result.phase, candidate, corrections=data)['export_phase']
+        del problem, result
+        for angle in ANGLES:
+            yield _encode_phase(phase+np.deg2rad(angle)*signal_mask, candidate, data.lut)
 
 
 def captured_means(root, *, attempt=None):
@@ -229,7 +200,7 @@ def captured_means(root, *, attempt=None):
     for path in paths:
         attempt = {}
         for group in json.loads(path.read_text(encoding='utf-8'))['groups']:
-            if 'mean' in group:
+            if 'mean' in group and (path.parent/group['mean']).is_file():
                 attempt[group['role']] = path.parent/group['mean']
         for role in attempt:
             point = role.rsplit(' / ', 1)[0]
@@ -239,10 +210,21 @@ def captured_means(root, *, attempt=None):
     return means
 
 
+def load_calibration_image(path):
+    """Read legacy NPY or camera BMP, restoring packed Mono16 counts."""
+    if path.suffix.lower() == '.npy':
+        return np.load(path, mmap_mode='r', allow_pickle=False)
+    with Image.open(path) as image:
+        frame = np.array(image)
+    if frame.ndim == 3:
+        return (frame[..., 0].astype(np.uint16) << 8) | frame[..., 1]
+    return frame
+
+
 def _block_result(root, grid, config, options, captures, points, floor):
     """Add the measured block residuals to the correction frozen during generation."""
     cells = [tuple(point['cell']) for point in points]
-    first = np.load(captures[0][0], mmap_mode='r', allow_pickle=False)
+    first = load_calibration_image(captures[0][0])
     roi = _block_roi(config, options, first.shape)
     commanded = options.get('commanded_phase')
     if commanded is None or (np.isscalar(commanded) and commanded == 0):
@@ -254,7 +236,7 @@ def _block_result(root, grid, config, options, captures, points, floor):
     modulation = measured.copy()
     residual = measured.copy()
     for cell, paths in zip(cells, captures, strict=True):
-        frames = np.stack([np.load(path, mmap_mode='r', allow_pickle=False)[roi] for path in paths])
+        frames = np.stack([load_calibration_image(path)[roi] for path in paths])
         scan = process_slm_scan({cell: frames}, tuple(grid['shape']), np.s_[:, :],
                                 commanded_phase=commanded, min_modulation=floor)
         measured[cell], modulation[cell], residual[cell] = (
@@ -323,7 +305,7 @@ def _reference_result(root, config, options, captures, points, floor):
     min_overlap = options.get('min_overlap', 8)
     def triplets():
         for paths in captures:
-            yield np.stack([np.load(path, allow_pickle=False) for path in paths])
+            yield np.stack([load_calibration_image(path) for path in paths])
 
     shape, patches = reference_scan_patches(triplets(), centers, radius, floor)
     missing = []
@@ -400,6 +382,8 @@ def _reference_result(root, config, options, captures, points, floor):
 def prepare_calibration(workflow, config, grid, settings, options, *, task, zernike=(),
                         runs=CALIBRATION_ROOT, resume=None, task_name=None):
     """Generate the scan patterns and freeze the configuration for later stages."""
+    if settings is not None:
+        settings = replace(settings, repeats=1)
     signal_mask = None
     sources = {key: value for key, value in config.corrections.items() if key in ('lut', 'target_phase')}
     if grid['kind'] == 'slm':
@@ -423,7 +407,6 @@ def prepare_calibration(workflow, config, grid, settings, options, *, task, zern
         correction = _radians(np.load(options['slm_calibration'], allow_pickle=False), config.hardware_shape)
         data = replace(load_corrections(replace(config, corrections=sources)), slm_phase=correction)
 
-    points = _moving_points(grid)
     digests = {}
     keys = ('slm_calibration', 'signal_mask') if grid['kind'] == 'ref' else ('block_slm_calibration',)
     paths = {key: options[key] for key in keys if options.get(key)}
@@ -447,7 +430,8 @@ def prepare_calibration(workflow, config, grid, settings, options, *, task, zern
                 else:
                     moving.append(point)
             saved_grid['points'] = moving
-        if previous['inputs'] != params or saved_grid != grid:
+        saved_inputs = dict(previous['inputs'], config=without_retired_fields(previous['inputs']['config']))
+        if saved_inputs != params or saved_grid != grid:
             raise ValueError('Resume requires the same grid, calibration files, and acquisition settings')
         if previous['status'] in ('complete', 'partial', 'diagnostic') and not previous.get('missing_points'):
             return root
@@ -466,24 +450,15 @@ def prepare_calibration(workflow, config, grid, settings, options, *, task, zern
     metadata = {'status': 'preparing', 'created_at': previous.get('created_at'),
                 'inputs': params, 'missing_points': previous.get('missing_points', [])}
     write_json(root/'calibration.json', metadata)
-    try:
-        _prepare_patterns(config, data, grid, points, root, task, zernike=zernike, signal_mask=signal_mask,
-                          block_slope=block_steering_slope(config, options) if grid['kind'] == 'slm' else None)
-        metadata['status'] = 'patterns ready'
-    except Exception as error:
-        metadata.update(status='interrupted', error=str(error))
-        raise
-    finally:
-        write_json(root/'calibration.json', metadata)
+    metadata.update(status='ready to acquire', pattern_storage='streamed')
+    write_json(root/'calibration.json', metadata)
     return root
 
 
 def _read_scan(root):
     grid = read_settings(root/'scan_grid.json')
     metadata = read_settings(root/'calibration.json')
-    values = metadata['inputs']['config'].copy()
-    values.pop('curvature_factors', None)
-    values.pop('stage2_start_iteration', None)
+    values = without_retired_fields(metadata['inputs']['config'])
     for key, default in RunConfig().snapshot().items():
         if isinstance(default, tuple) and isinstance(values.get(key), list):
             values[key] = tuple(values[key])
@@ -512,20 +487,59 @@ def capture_calibration(workflow, path, *, task, settings=None, missing_only=Fal
         settings = CaptureSettings(**(saved_settings or {}))
     means = captured_means(root)
     missing = set(metadata.get('missing_points', []))
-    pending = [(role, root/'slm_phase'/f'point_{i:04}_{angle:03}.npy')
-               for i, group in enumerate(_phase_groups(grid))
-               if not missing_only or i in missing or any(role not in means for role in group)
-               for role, angle in zip(group, ANGLES)]
-    if any(not pattern.is_file() for _, pattern in pending):
-        raise ValueError('The selected folder is missing SLM patterns. Generate SLM phase first.')
-    attempt = root/'image'/f'capture_{len(list((root/"image").glob("capture_*"))):04}' if pending else None
+    groups = _phase_groups(grid)
+    selected = [i for i, group in enumerate(groups)
+                if not missing_only or i in missing or any(role not in means for role in group)]
+    names = None
+    if grid['kind'] == 'slm' or metadata.get('pattern_storage') == 'streamed':
+        settings = replace(settings, repeats=1)
+        inputs = metadata['inputs']
+        options = inputs['options']
+        for key, expected in inputs['source_digests'].items():
+            if key == 'block_slm_calibration':
+                continue  # Acquisition uses the archived copy.
+            source = (Path(options[key]) if key in ('slm_calibration', 'signal_mask')
+                      else Path(config.preset_dir)/config.corrections[key]['path'])
+            with source.open('rb') as stream:
+                if file_digest(stream, 'sha256').hexdigest() != expected:
+                    raise ValueError(f'{key} changed since this scan was prepared')
+        points = _moving_points(grid)
+        selected_points = [points[i] for i in selected]
+        if grid['kind'] == 'slm':
+            lut_config = replace(config, corrections={k: v for k, v in config.corrections.items() if k == 'lut'})
+            lut = load_corrections(lut_config).lut
+            prior = root/'slm_phase'/'base_slm_correction.npy'
+            correction = np.load(prior, allow_pickle=False) if prior.is_file() else None
+            frames = block_scan_patterns(config, grid['reference'], [p['center'] for p in selected_points],
+                                         lut=lut, block_size=grid['block_size'],
+                                         slope=block_steering_slope(config, options), phase_correction=correction)
+        else:
+            sources = {k: v for k, v in config.corrections.items() if k in ('lut', 'target_phase')}
+            data = load_corrections(replace(config, corrections=sources))
+            correction = np.load(options['slm_calibration'], allow_pickle=False)
+            data = replace(data, slm_phase=_radians(correction, config.hardware_shape))
+            mask = np.load(options['signal_mask'], allow_pickle=False) if options.get('signal_mask') else 1.
+            frames = _reference_patterns(config, data, grid, selected_points, task,
+                                         zernike=inputs['zernike'], signal_mask=mask)
+        names = {}
+        for i, point in zip(selected, selected_points, strict=True):
+            row, col = point['cell']
+            for role, angle in zip(groups[i], ANGLES, strict=True):
+                names[role] = f'row_{row:02d}_col_{col:02d}_phase_{angle:03d}.bmp'
+        pending = zip(names, frames, strict=True)
+    else:
+        pending = [(role, root/'slm_phase'/f'point_{i:04}_{angle:03}.npy')
+                   for i in selected for role, angle in zip(groups[i], ANGLES)]
+        if any(not pattern.is_file() for _, pattern in pending):
+            raise ValueError('The selected folder is missing SLM patterns')
+    attempt = root/'image'/f'capture_{len(list((root/"image").glob("capture_*"))):04}' if selected else None
     metadata.update(status='capturing', capture_settings=asdict(settings),
                     capture_attempt=attempt.name if attempt and not missing_only else None)
     metadata.pop('error', None)
     write_json(root/'calibration.json', metadata)
     try:
         if attempt:
-            workflow._capture(pending, settings, attempt, task, archive_means=True)
+            workflow._capture(pending, settings, attempt, task, archive_means=names is None, camera_only_names=names)
         metadata['status'] = 'camera scan complete'
     except Exception as error:
         metadata.update(status='interrupted', error=str(error))
