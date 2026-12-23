@@ -76,7 +76,7 @@ The simulated devices verify software flow only. Confirm SLM screen mapping, cam
 | --- | --- |
 | **Task name**, **Results folder** | Name and parent directory of the single optimization run. The scan dialog has its own task name, and generated scans use the scan results directory. |
 | **Minimal output** | Save the files needed to reload the run and use it in Measurement. Clear it to retain additional diagnostics. |
-| **Max steps** | Number of Adam updates in a normal run. In a scan this applies to each point. |
+| **Max steps** | Number of Adam updates for a normal run. Position Scan uses this budget once at zero offset. Amplitude Scan uses it once per point. |
 | **Mode**, **HG orders** | Select TEM00, TEM01, or HG for every target beam. The local-axis order pair `[m, n]` is used for HG. |
 | **Array [rows, cols]** | Shape of the regular array. Regular beam IDs run left to right, then top to bottom, starting at zero. |
 | **Pitch X**, **Pitch Y** | Center spacing as a fraction of the full FFT column or row count, respectively. For example, `0.012` means 1.2% of that axis. |
@@ -110,14 +110,14 @@ The simulated devices verify software flow only. Confirm SLM screen mapping, cam
 
 ### Parameter scans
 
-Open **Start Scan…**, set the scan parameters, click **Preview** to validate and freeze the point sequence, then click **Generate**. Editing scan inputs invalidates the preview. A scan preset adds `gui.scan` to the base optimization settings. Importing one pre-fills the dialog.
+Open **Start Scan…**, set the scan parameters, click **Preview** to validate and freeze the point sequence, then click **Generate**. Editing scan inputs invalidates the preview. A scan preset adds `gui.scan` to the base optimization settings. Importing one pre-fills the dialog. Older position presets with `count: [Nx, Ny]` and percentage `step: [X, Y]` convert to 2D endpoints. Legacy presets without an array shape keep their single probe.
 
 | Scan type | How it uses and overrides Optimize |
 | --- | --- |
-| **Position** | Uses one moving probe with the selected mode, HG order, waist and common angle. The scan replaces the array and custom centers with one position per step and clears per-beam amplitude, phase and width corrections. Enter **Start** as normalized `[row, col]`, **Count** as `[Nx, Ny]`, and increments as percentages `[X, Y]`. X changes fastest. For example, start `[0, -0.012]`, count `[3, 1]`, and increments `[1.2, 0]` scan columns −0.012, 0 and 0.012 relative to the FFT center. The box region can expand to include the probe. |
+| **Position** | Uses the entire layout in **Preview Target** at offset `[0, 0]`, including custom centers, mode and per-beam settings. Optimizes this reference once, then adds an SLM phase slope for each requested offset. **1D** takes Start, End and a point count and samples the straight line. **2D** takes Start, End and `[rows, cols]` and samples the axis-aligned grid, columns first. Both endpoints use normalized `[row, col]` offsets, so `0.012` is 1.2% of that FFT axis. Endpoints are included on axes with more than one sample. |
 | **Amplitude** | Uses the current array or custom centers. The selected zero-based **Beam ID** gets the absolute field factor `start + step_index × increment` at each step. All other beams retain their starting amplitudes. |
 
-Each scan step uses one 0° export variant and clears the single-run evaluation target. The original Optimize geometry stays in the editor. Generated scans can be reopened in **Measurement → Play Scan…**. For scans associated with a TCP upload, the Client can download `results.csv` and `input_factors.csv`. The input factors are compensation estimates from reconstructed peak ratios.
+The Position Scan reference is saved in `position_reference/`. Each point keeps the usual phase, config and metrics paths. Position Scan uses the translated reference complex field, including its target-plane phase, to evaluate each generated frame. Export still applies the configured steering, SLM correction and circular phase aperture. Each scan step uses one 0° export variant and clears the single-run evaluation target. The original Optimize geometry stays in the editor. Generated scans can be reopened in **Measurement → Play Scan…**. For scans associated with a TCP upload, the Client can download `results.csv` and `input_factors.csv`. The input factors are compensation estimates from reconstructed peak ratios.
 
 ## USB Scan
 

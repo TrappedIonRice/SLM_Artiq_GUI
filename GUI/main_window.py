@@ -951,6 +951,7 @@ class MainWindow(W.QMainWindow):
             if extra.get('zernike'):
                 zernike_phase((2, 2), extra['zernike'], 1)
             if scan:
+                scan = dict(kind=scan['kind'], task_name=scan['task_name'], **scan_values(scan))
                 build_scan_points(config, corrections, scan['kind'], **scan_values(scan))
         if remote:
             # A network preset must never redirect the host output directory.
@@ -1777,11 +1778,14 @@ class MainWindow(W.QMainWindow):
         stack.addWidget(position)
         stack.addWidget(amplitude)
         pform, aform = W.QFormLayout(position), W.QFormLayout(amplitude)
+        dimension = self._choice(pform, 'Path', ['1D', '2D'])
         start_rc = self._line(pform, 'Start [row, col]', '[0, 0]')
-        nx = self._line(pform, 'Nx', 3)
-        ny = self._line(pform, 'Ny', 1)
-        dx = self._line(pform, 'Step X (% of FFT width)', '1.2')
-        dy = self._line(pform, 'Step Y (% of FFT height)', '1.2')
+        end_rc = self._line(pform, 'End [row, col]', '[0, 0.024]')
+        count = self._line(pform, 'Points', 3)
+        scan_rows = self._line(pform, 'Rows', 1)
+        scan_cols = self._line(pform, 'Columns', 3)
+        start_rc.setToolTip('Normalized offset from the Preview Target layout')
+        end_rc.setToolTip(start_rc.toolTip())
         beam = W.QComboBox()
         centers = _spot_layout(config)[0]
         for index, (row, col) in enumerate(centers):
@@ -1813,8 +1817,10 @@ class MainWindow(W.QMainWindow):
             name = kind.currentText().lower()
             try:
                 if name == 'position':
-                    values = {'start': json.loads(start_rc.text()), 'count': (int(nx.text()), int(ny.text())),
-                              'step': (float(dx.text()), float(dy.text()))}
+                    values = {'dimension': dimension.currentText(), 'start': json.loads(start_rc.text()),
+                              'end': json.loads(end_rc.text()),
+                              'count': int(count.text()) if dimension.currentText() == '1D'
+                              else [int(scan_rows.text()), int(scan_cols.text())]}
                 else:
                     values = {'start': float(a0.text()), 'count': int(n.text()), 'step': float(da.text()),
                               'beam_id': beam.currentData()}
@@ -1823,7 +1829,10 @@ class MainWindow(W.QMainWindow):
                 reset()
                 preview.setPlainText(str(error))
                 return
-            lines = [f'{len(points)} points · X advances first' if name == 'position' else f'{len(points)} points']
+            lines = [f'{len(points)} points']
+            if name == 'position':
+                order = 'straight line' if values['dimension'] == '1D' else 'columns advance first'
+                lines.append(f'{config.spot_count} beams · Preview Target layout at [0, 0] · {order}')
             for i, point in enumerate(points):
                 if name == 'position':
                     y, x = point.request['center_rc']
@@ -1839,7 +1848,16 @@ class MainWindow(W.QMainWindow):
         kind.currentIndexChanged.connect(stack.setCurrentIndex)
         kind.currentIndexChanged.connect(reset)
         beam.currentIndexChanged.connect(reset)
-        for entry in (start_rc, nx, ny, dx, dy, a0, da, n):
+        def set_dimension():
+            line = dimension.currentText() == '1D'
+            for field, visible in ((count, line), (scan_rows, not line), (scan_cols, not line)):
+                field.setVisible(visible)
+                pform.labelForField(field).setVisible(visible)
+            reset()
+
+        dimension.currentIndexChanged.connect(set_dimension)
+        set_dimension()
+        for entry in (start_rc, end_rc, count, scan_rows, scan_cols, a0, da, n):
             entry.textChanged.connect(reset)
         preview_button.clicked.connect(prepare)
         if self.scan_settings:
@@ -1847,9 +1865,16 @@ class MainWindow(W.QMainWindow):
             task_name.setText(scan['task_name'])
             kind.setCurrentText(scan['kind'].title())
             if scan['kind'] == 'position':
-                start_rc.setText(json.dumps(scan['start']))
-                for field, value in zip((nx, ny, dx, dy), (*scan['count'], *scan['step'])):
-                    field.setText(str(value))
+                values = scan_values(scan)
+                dimension.setCurrentText(values['dimension'])
+                start_rc.setText(json.dumps(values['start']))
+                end_rc.setText(json.dumps(values['end']))
+                if values['dimension'] == '1D':
+                    count.setText(str(values['count']))
+                else:
+                    ny, nx = values['count']
+                    scan_rows.setText(str(ny))
+                    scan_cols.setText(str(nx))
             else:
                 beam.setCurrentIndex(scan['beam_id'])
                 for field, key in zip((a0, da, n), ('start', 'step', 'count')):

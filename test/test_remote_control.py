@@ -104,7 +104,8 @@ def test_loopback(tmp_path, monkeypatch):
         for kind in ['single', 'position', 'amplitude', 'hg']:
             scan = None
             if kind in ('position', 'hg'):
-                scan = dict(kind='position', start=[0., 0.], count=[2, 1], step=[5., 0.], task_name=kind)
+                scan = dict(kind='position', start=[0., 0.], end=[.025, .05], count=2 if kind == 'position' else [1, 2],
+                            dimension='1D' if kind == 'position' else '2D', task_name=kind)
             if kind == 'amplitude':
                 scan = dict(kind=kind, beam_id=1, start=1., count=2, step=-.2, task_name=kind)
             raw = dict(name=kind, array_shape=[1, 2], pitch=.15, hardware_shape=[64, 80],
@@ -115,7 +116,7 @@ def test_loopback(tmp_path, monkeypatch):
             if scan:
                 raw['gui']['scan'] = scan
             if kind in ('position', 'hg'):
-                raw['angles_deg'] = [33.]
+                raw['angles_deg'] = [33., 33.]
             client.load(raw)
             client.fields['learning_rate'].setText('0.003')
             client.path = client.folder/(kind+'.json')
@@ -152,8 +153,8 @@ def test_loopback(tmp_path, monkeypatch):
                 assert json.loads(old.read_text())['status'] == 'superseded'
             receipt = client.pending[0]
             if kind in ('position', 'hg'):
-                assert cfg.spot_count == 1 and cfg.angles_deg == [33.]
-                assert 'array_shape' not in json.loads(client.path.read_text())
+                assert cfg.spot_count == 2 and cfg.angles_deg == [33., 33.]
+                assert 'array_shape' in json.loads(client.path.read_text())
             QTimer.singleShot(0, generate)
             host._start_parameter_scan()
             assert not errors, errors
@@ -172,6 +173,9 @@ def test_loopback(tmp_path, monkeypatch):
                 base, host.workflow.optimization_corrections(base), scan['kind'],
                 **{key: value for key, value in scan.items() if key not in ('kind','task_name')})
             manifest = json.loads((output/'scan.json').read_text())
+            if kind in ('position', 'hg'):
+                assert manifest['position_method'] == 'phase_slope'
+                assert (output/manifest['reference_config']).is_file()
             assert [point.request for point in expected_points] == [step['request'] for step in manifest['steps']]
             for step, point in zip(manifest['steps'], expected_points):
                 assert len(step['beams']) == point.config.spot_count
@@ -199,3 +203,29 @@ def test_loopback(tmp_path, monkeypatch):
         client.close()
         host.close()
         wait(lambda: host.usb_shutdown_complete and host._can_close)
+
+
+def test_position_scan_paths():
+    """The zero-offset layout comes from Optimize and all beams translate together."""
+    import numpy as np
+    from GUI.parameter_scan import build_scan_points
+    from remote_control.preset_editor import scan_values
+    from slm_optimization.config import RunConfig
+    from slm_optimization.interfaces import CorrectionData
+
+    cfg = RunConfig(array_shape=(4, 4), pitch=.03)
+    data = CorrectionData()
+    line = build_scan_points(cfg, data, 'position', dimension='1D',
+                             start=[-.1, -.2], end=[.1, .2], count=3)
+    assert line[1].request['center_rc'] == [0., 0.]
+    grid = build_scan_points(cfg, data, 'position', dimension='2D',
+                             start=[0., 0.], end=[.1, .2], count=[2, 3])
+    np.testing.assert_allclose([p.request['center_rc'] for p in grid],
+                               [[0, 0], [0, .1], [0, .2], [.1, 0], [.1, .1], [.1, .2]])
+    assert all(p.config.spot_count == 16 for p in line + grid)
+    np.testing.assert_allclose(np.asarray(grid[-1].config.positions)-grid[0].config.positions,
+                               np.tile([.1, .2], (16, 1)))
+    legacy = scan_values(dict(kind='position', task_name='legacy', start=[0., 0.],
+                              step=[10., 10.], count=[3, 2]))
+    assert legacy['count'] == [2, 3]
+    assert legacy['end'] == [.1, .2]

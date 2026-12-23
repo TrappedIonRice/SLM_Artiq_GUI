@@ -104,7 +104,7 @@ class Client(W.QMainWindow):
         self.fields = {}
         for key in ('name', 'waist_row_px', 'hg_order', 'angles_deg', *ARRAY, 'max_steps',
                     'curvature', 'learning_rate', 'zernike', 'corrections', 'task_name',
-                    'start', 'count', 'step', 'beam_id'):
+                    'dimension', 'start', 'end', 'count', 'step', 'beam_id'):
             field = W.QLineEdit()
             self.fields[key] = field
             self.form.addRow(key.replace('_', ' ').capitalize(), field)
@@ -162,10 +162,12 @@ class Client(W.QMainWindow):
         position = kind == 'position'
         for key, field in self.fields.items():
             show = True
-            if key in ARRAY:
-                show = not position
-            elif key in ('start', 'step', 'count', 'task_name', 'beam_id'):
-                show = kind != 'single' and (key != 'beam_id' or kind == 'amplitude')
+            if key in ('dimension', 'end'):
+                show = position
+            elif key in ('step', 'beam_id'):
+                show = kind == 'amplitude'
+            elif key in ('start', 'count', 'task_name'):
+                show = kind != 'single'
             elif key == 'hg_order':
                 show = self.mode.currentText() == 'hg'
             elif key == 'angles_deg':
@@ -173,8 +175,9 @@ class Client(W.QMainWindow):
             field.setVisible(show)
             self.form.labelForField(field).setVisible(show)
         self.label('start', 'Start [row, col]' if position else 'Start field factor')
-        self.label('step', 'Step [X %, Y %]' if position else 'Amplitude increment')
-        self.label('count', 'Count [Nx, Ny]' if position else 'Points')
+        self.label('step', 'Amplitude increment')
+        self.label('end', 'End [row, col]')
+        self.label('count', 'Points or [rows, cols]' if position else 'Points')
 
     def edit_advanced(self):
         """Edit advanced JSON in a dialog and commit only on acceptance."""
@@ -211,14 +214,7 @@ class Client(W.QMainWindow):
         """Initialize task-dependent defaults without changing common fields."""
         kind = KINDS[self.kind.currentIndex()]
         for key, value in DEFAULTS.get(kind, {}).items():
-            self.fields[key].setText(json.dumps(value))
-        if kind == 'position':
-            try:
-                angles = json.loads(self.fields['angles_deg'].text())
-                if angles:
-                    self.fields['angles_deg'].setText(json.dumps(angles[:1]))
-            except ValueError:
-                pass
+            self.fields[key].setText(str(value) if key == 'dimension' else json.dumps(value))
         if self.advanced_json:
             try:
                 values = json.loads(self.advanced_json)
@@ -249,11 +245,9 @@ class Client(W.QMainWindow):
         data['task_name'] = scan.get('task_name', 'parameter_scan')
         for key, field in self.fields.items():
             value = data.pop(key, scan.get(key))
-            field.setText(value if key in ('name', 'task_name') else json.dumps(value))
+            field.setText(value if key in ('name', 'task_name') else (str(value or '1D') if key == 'dimension' else json.dumps(value)))
         for key in ('output_root', 'preset_dir'):
             data.pop(key)
-        if scan and scan['kind'] == 'position':
-            self.fields['positions'].setText('null')
         if scan:
             for key in EXPORT:
                 data.pop(key, None)
@@ -271,13 +265,14 @@ class Client(W.QMainWindow):
         gui = dict(self.gui)
         gui.pop('scan', None)
         for key, field in self.fields.items():
-            if field.isHidden() or key in ('task_name', 'start', 'step', 'count', 'beam_id'):
+            if field.isHidden() or key in ('task_name', 'dimension', 'start', 'end', 'step', 'count', 'beam_id'):
                 continue
             data[key] = field.text() if key == 'name' else json.loads(field.text())
         gui['zernike'] = data.pop('zernike')
         if kind != 'single':
             gui['scan'] = dict(kind=kind, task_name=self.fields['task_name'].text(),
-                               **{key: json.loads(self.fields[key].text()) for key in DEFAULTS[kind]})
+                               **{key: self.fields[key].text() if key == 'dimension' else json.loads(self.fields[key].text())
+                                  for key in DEFAULTS[kind]})
         waist = data.pop('waist_row_px')
         data['waist_scale'] = waist/RunConfig(**data).waist_row_px_per_scale
         data['gui'] = gui

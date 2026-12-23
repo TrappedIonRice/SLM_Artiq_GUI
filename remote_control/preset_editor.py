@@ -8,33 +8,43 @@ from slm_optimization.result_paths import validate_task_name
 
 KINDS = ('single', 'position', 'amplitude')
 DEFAULTS = {
-    'position': dict(start=[0, 0], count=[3, 1], step=[1.2, 1.2]),
+    'position': dict(dimension='1D', start=[0, 0], end=[0, .024], count=3),
     'amplitude': dict(start=1., count=3, step=-.1, beam_id=0),
 }
 ARRAY = ('array_shape', 'pitch', 'pitch_x', 'pitch_y', 'positions')
 EXPORT = ('phase_offsets_deg', 'display_offset_deg', 'evaluation_target')
-VECTORS = ('spot_phase', 'spot_amplitude', 'beam_width')
 
 
 def scan_values(scan):
     """Translate serialized scan settings to build_scan_points keywords."""
     kind = scan['kind']
-    if kind not in DEFAULTS or scan.keys() - {'kind', 'task_name', *DEFAULTS[kind]}:
-        raise ValueError('Unknown scan type or field')
+    if kind not in DEFAULTS:
+        raise ValueError('Unknown scan type')
     validate_task_name(scan['task_name'])
-    values = {key: scan[key] for key in DEFAULTS[kind]}
-    counts = values['count'] if kind == 'position' else [values['count']]
-    if (len(counts) != (2 if kind == 'position' else 1)
-            or any(type(n) is not int or n < 1 for n in counts) or math.prod(counts) > 4096):
-        raise ValueError('Expected 1 to 4096 scan points')
+    values = {key: value for key, value in scan.items() if key not in ('kind', 'task_name')}
     if kind == 'position':
-        start, step = values['start'], values['step']
-        if len(start) != 2 or len(step) != 2:
-            raise ValueError('Provide start [row,col] and step [x,y]')
-        for n, delta, origin in zip(counts, step, reversed(start)):
-            if (n > 1 and not delta) or not all(-.5 <= v < .5 for v in (origin, origin+(n-1)*delta/100)):
-                raise ValueError('Check position range and step')
-    elif min(values['start'], values['start']+(counts[0]-1)*values['step']) < 0:
+        if set(values) == {'start', 'count', 'step'}:
+            # Older presets stored [Nx, Ny] and percentage increments.
+            nx, ny = values['count']
+            dx, dy = values['step']
+            y, x = values['start']
+            values = dict(dimension='2D', start=[y, x],
+                          end=[y+(ny-1)*dy/100, x+(nx-1)*dx/100], count=[ny, nx])
+        if set(values) != set(DEFAULTS[kind]) or values['dimension'] not in ('1D', '2D'):
+            raise ValueError('Provide dimension (1D or 2D), start, end, and count')
+        counts = [values['count']] if values['dimension'] == '1D' else values['count']
+        for endpoint in (values['start'], values['end']):
+            if len(endpoint) != 2 or not all(-.5 <= v < .5 for v in endpoint):
+                raise ValueError('Start and end must be normalized [row, col] offsets in [-0.5, 0.5)')
+        if len(counts) != (1 if values['dimension'] == '1D' else 2):
+            raise ValueError('2D count must contain [rows, cols]')
+    else:
+        if set(values) != set(DEFAULTS[kind]):
+            raise ValueError('Unknown amplitude scan field')
+        counts = [values['count']]
+    if any(type(n) is not int or n < 1 for n in counts) or math.prod(counts) > 4096:
+        raise ValueError('Expected 1 to 4096 scan points')
+    if kind == 'amplitude' and min(values['start'], values['start']+(counts[0]-1)*values['step']) < 0:
         raise ValueError('Negative amplitude')
     return values
 
@@ -46,16 +56,12 @@ def portable(raw):
         data.pop(key, None)
     scan = data.get('gui', {}).get('scan')
     if scan is not None:
-        scan_values(scan)
+        if scan['kind'] == 'position' and 'step' in scan:
+            # Legacy position presets with no geometry represented one probe.
+            data.setdefault('array_shape', [1, 1])
+        data['gui']['scan'] = dict(kind=scan['kind'], task_name=scan['task_name'], **scan_values(scan))
         for key in EXPORT:
             data.pop(key, None)
-        if scan['kind'] == 'position':
-            for key in ARRAY:
-                data.pop(key, None)
-            for key in VECTORS:
-                data.get('corrections', {}).pop(key, None)
-            if data.get('angles_deg') is not None and len(data['angles_deg']) != 1:
-                raise ValueError('Position scan requires exactly one probe angle')
     json.dumps(data, allow_nan=False)
     return data
 
@@ -67,8 +73,6 @@ def expand(raw):
     scan = gui.get('scan')
     if scan:
         data.update(phase_offsets_deg=[0.], display_offset_deg=0.)
-        if scan['kind'] == 'position':
-            data.update(array_shape=[1, 1], positions=[scan['start']])
     cfg = RunConfig(**data)
     validate_config(cfg)
     validate_task_name(cfg.name)

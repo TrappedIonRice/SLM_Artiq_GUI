@@ -18,10 +18,11 @@ from PIL import Image
 from hardware_control.slm import SLM_ACTIVE_SHAPE, SLM_DISPLAY_SHAPE
 from slm_optimization.config import RunConfig, load_preset, validate_config
 from slm_optimization.interfaces import CorrectionData, validate_corrections
-from slm_optimization.optics import _spot_layout
+from slm_optimization.optics import _spot_layout, build_problem, propagate_ortho
+from slm_optimization.optimization import evaluate
 from slm_optimization.result_paths import SCAN_ROOT, create_task_directory
 from slm_optimization.workflow import (_encode_phase, _reconstruct_exported_field,
-                                      load_exported_phase, run_once)
+                                      load_exported_phase, postprocess_phase, RunResult, run_once, save_run)
 
 from .experiment_workflow import (TaskCancelled, _radians, read_settings,
                                   simulation_beam_metrics, write_json, zernike_phase)
@@ -34,37 +35,30 @@ class ScanPoint:
     request: dict
 
 
-def build_scan_points(config, corrections, kind, *, start, count, step, beam_id=None):
+def build_scan_points(config, corrections, kind, *, start, count, step=None, end=None, dimension=None, beam_id=None):
     """Validate the complete sequence and return ordered configurations and targets."""
     validate_config(config)
     config = replace(config, phase_offsets_deg=(0.,), display_offset_deg=0., evaluation_target=None)
     if kind == 'position':
-        if len(count) != 2 or any(type(n) is not int or n < 1 for n in count):
-            raise ValueError('Nx and Ny must be positive integers')
-        nx, ny = count
-        start, spacing = np.asarray(start, dtype=float), np.asarray(step, dtype=float)
-        if start.shape != (2,) or spacing.shape != (2,) or not np.isfinite([start, spacing]).all():
-            raise ValueError('Enter a finite [row, col] start and finite X/Y increments')
-        dx, dy = spacing/100
-        if (nx > 1 and dx == 0) or (ny > 1 and dy == 0):
-            raise ValueError('A scanned axis needs a nonzero increment')
-        sources = {k: v for k, v in config.corrections.items() if k not in ('spot_amplitude', 'spot_phase', 'beam_width')}
-        # Move a single probe, preserving its mode, orders and rotation.
-        angles = config.angles_deg
-        if angles is not None and len(angles) != 1:
-            if len(set(angles)) != 1:
-                raise ValueError('Specify one common angle for the moving probe')
-            angles = angles[:1]
-        config = replace(config, array_shape=(1, 1), angles_deg=angles, corrections=sources)
-        corrections = replace(corrections, spot_amplitude=None, spot_phase=None, beam_width=None)
+        from remote_control.preset_editor import scan_values
+        settings = dict(start=start, count=count)
+        settings.update(dict(step=step) if dimension is None else dict(dimension=dimension, end=end))
+        values = scan_values(dict(kind='position', task_name='position', **settings))
+        start, end = values['start'], values['end']
+        if values['dimension'] == '1D':
+            offsets = np.linspace(start, end, values['count'])
+        else:
+            ny, nx = values['count']
+            offsets = [(y, x) for y in np.linspace(start[0], end[0], ny)
+                       for x in np.linspace(start[1], end[1], nx)]
+        centers = _spot_layout(config)[0]/config.shape-.5
         points = []
-        for iy, ix in np.ndindex(ny, nx):
-            center = (start+[iy*dy, ix*dx]).tolist()
-            # The normal box fidelity still needs to contain the moved probe.
-            box = min(.5, max(config.box_half_fraction, max(map(abs, center))+1/min(config.shape)))
-            point = replace(config, positions=[center], box_half_fraction=box)
+        for offset in offsets:
+            moved = centers+offset
+            box = min(.5, max(config.box_half_fraction, np.abs(moved).max()+1/min(config.shape)))
+            point = replace(config, positions=moved.tolist(), box_half_fraction=float(box))
             _spot_layout(point)
-            points.append(ScanPoint(point, corrections, {'center_rc': center}))
+            points.append(ScanPoint(point, corrections, {'center_rc': list(offset)}))
         return points
 
     if kind != 'amplitude':
@@ -180,6 +174,38 @@ def _equalize(root, manifest):
         })
 
 
+def _slope_run(reference, config, corrections, offset):
+    """Translate the zero-offset solution and archive it in the regular run format."""
+    dy, dx = offset
+    rows, cols = config.shape
+    y = np.arange(rows)-rows//2
+    x = np.arange(cols)-cols//2
+    ramp = 2*np.pi*(dy*y[:, None]+dx*x[None, :])
+    multiplier = np.exp(1j*ramp)
+    original = reference.optimization
+    problem = build_problem(config, corrections=corrections)
+
+    def translate(field):
+        return propagate_ortho(propagate_ortho(field, inverse=True)*multiplier)
+
+    # Translate design curvature and target-side phase with the entire reference field.
+    problem.target = translate(reference.problem.target)
+    problem.compensation = np.angle(translate(np.exp(1j*reference.problem.compensation)))
+    reported = translate(original.reported_field)
+    reconstructed = translate(original.reconstructed_field)
+    phase = original.phase+ramp
+    optimization = replace(original, phase=phase, reported_field=reported,
+                           reconstructed_field=reconstructed, history=[],
+                           metrics={'reported': evaluate(reported, problem),
+                                    'reconstructed': evaluate(reconstructed, problem)},
+                           seed_metadata={**original.seed_metadata, 'position_slope_rc': list(offset)})
+    products = postprocess_phase(phase, config, corrections=corrections)
+    path = create_task_directory(config.output_root, 'optimization', timestamp=False)
+    result = RunResult(optimization, products, {}, path, problem)
+    save_run(result, path, config, compact=True)
+    return result
+
+
 def generate_scan(kind, points, *, task, root=SCAN_ROOT, inputs=None, base_config=None, zernike=(),
                   task_name=None):
     """Run the frozen point list offline and checkpoint each successful export."""
@@ -209,6 +235,21 @@ def generate_scan(kind, points, *, task, root=SCAN_ROOT, inputs=None, base_confi
     try:
         hardware_phase = (zernike_phase(initial.config.hardware_shape, zernike, initial.config.crop_size/2)
                           if zernike else None)
+        reference = None
+        if kind == 'position':
+            # Recover the zero-offset layout even when a caller supplies only ScanPoints.
+            offset = initial.request['center_rc']
+            zero = replace(initial.config, positions=(np.asarray(initial.config.positions)-offset).tolist(),
+                           output_root=str(folder))
+            if base_config is not None:
+                zero = replace(base_config, output_root=str(folder), phase_offsets_deg=(0.,),
+                               display_offset_deg=0., evaluation_target=None)
+            manifest['position_method'] = 'phase_slope'
+            manifest['reference_config'] = 'position_reference/config.json'
+            _save_manifest(folder, manifest)
+            reference = run_once(zero, corrections=replace(initial.corrections, slm_phase=hardware_phase),
+                                 observer=lambda i, _: task.progress(0, len(points), f'Zero-offset optimization · {i}/{zero.max_steps}'),
+                                 cancel_check=task.check, run_name='position_reference', compact=True)
         for entry, point in zip(manifest['steps'], points):
             task.check()
             k = entry['step']
@@ -220,8 +261,11 @@ def generate_scan(kind, points, *, task, root=SCAN_ROOT, inputs=None, base_confi
             def observe(iteration, losses):
                 task.progress(k, len(points), f'Point {k+1}/{len(points)} · iteration {iteration}/{cfg.max_steps}')
 
-            run = run_once(cfg, corrections=corrections, observer=observe, cancel_check=task.check,
-                           run_name='optimization', compact=True)
+            if reference is None:
+                run = run_once(cfg, corrections=corrections, observer=observe, cancel_check=task.check,
+                               run_name='optimization', compact=True)
+            else:
+                run = _slope_run(reference, cfg, corrections, point.request['center_rc'])
             archive = exports/f'step_{k}.npy'
             copyfile(run.run_dir/'phase_export.npy', archive)
             metrics, beams = _beam_peaks(run, cfg)

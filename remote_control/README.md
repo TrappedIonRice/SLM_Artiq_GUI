@@ -37,9 +37,10 @@ Disabled entries are ignored. No external correction data travels in the protoco
 
 An accepted upload selects Optimize. Review the fields before pressing Optimize
 or Start Scan → Preview → Generate. No remote command starts a task or drives hardware.
-The Host scan dialog can also import/export scan JSON. Position start is normalized
-[row, col], steps are [X %, Y %] and counts are [Nx, Ny], X fastest. A probe retains
-its mode and one angle. Waist is the TEM00-equivalent radius in FFT rows.
+The Host scan dialog can also import/export scan JSON. Position Scan translates the complete Optimize layout from zero offset, with one
+reference optimization. Start and end are normalized [row, col] offsets.
+Use dimension 1D with an integer count for a straight line, or 2D with [rows, cols]
+for an axis-aligned grid with columns advancing first.
 Amplitude scan uses zero-based beam IDs and field factors. Remote presets are
 bounded to 4096 steps, 65536 lobes, 2 million step-lobe pairs and 32 Mi FFT pixels.
 The transfer limit is 8 MiB per payload. Full correction and scan validation occurs
